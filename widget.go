@@ -8,6 +8,7 @@ import (
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/core"
+	"github.com/bankai-tensei/gowaku/input"
 	"github.com/bankai-tensei/gowaku/layout"
 	"github.com/bankai-tensei/gowaku/paint"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
@@ -38,14 +39,16 @@ func (w WebView) CreateState() core.State {
 type webViewState struct {
 	core.StateBase
 
-	ctrl     *Controller
-	owned    bool
-	img      *paint.Image
-	started  bool
-	width    int
-	height   int
-	held     bool
-	scale    float32
+	ctrl       *Controller
+	owned      bool
+	img        *paint.Image
+	imgLogW    float32
+	imgLogH    float32
+	started    bool
+	width      int
+	height     int
+	held       bool
+	scale      float32
 }
 
 func (s *webViewState) InitState() {
@@ -64,7 +67,10 @@ func (s *webViewState) InitState() {
 		s.started = true
 		s.width, s.height = s.ctrl.Size()
 		if f := s.ctrl.Frame(); f != nil {
+			sc := s.ctrl.FrameScale()
 			s.img = paint.NewImage(f)
+			s.imgLogW = float32(f.Rect.Dx()) / sc
+			s.imgLogH = float32(f.Rect.Dy()) / sc
 		}
 	} else if w.HTML != "" {
 		_ = s.ctrl.LoadHTML(w.HTML, w.BaseURL)
@@ -74,10 +80,15 @@ func (s *webViewState) InitState() {
 
 	s.ctrl.OnFrame(func(im *image.RGBA) {
 		pimg := paint.NewImage(im)
+		sc := s.ctrl.FrameScale()
+		lw := float32(im.Rect.Dx()) / sc
+		lh := float32(im.Rect.Dy()) / sc
 		gowaku.Post(func() {
 			if s.Mounted() {
 				s.SetState(func() {
 					s.img = pimg
+					s.imgLogW = lw
+					s.imgLogH = lh
 				})
 			}
 		})
@@ -169,11 +180,26 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 				s.ensureSize(w, h, scale)
 			}
 
-			pic := basic.Image{
-				Source: s.img,
+			// Render the image at its own logical dimensions inside a clipped box so
+			// live resize never stretches or distorts the previous frame.
+			imgW, imgH := s.imgLogW, s.imgLogH
+			if imgW <= 0 || imgH <= 0 {
+				imgW, imgH = float32(w), float32(h)
+			}
+			pic := basic.SizedBox{
 				Width:  float32(w),
 				Height: float32(h),
-				Label:  label,
+				Child: basic.ClipRect{
+					Child: basic.Align{
+						Alignment: layout.AlignTopLeft,
+						Child: basic.Image{
+							Source: s.img,
+							Width:  imgW,
+							Height: imgH,
+							Label:  label,
+						},
+					},
+				},
 			}
 
 			listener := interact.Listener{
@@ -189,7 +215,7 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 					case core.PointerMove:
 						if s.held {
 							e.Handled = true
-							_ = s.ctrl.SendMouse(proto.MouseMove, proto.MouseButtonLeft, x, y, 16, 0) // EVENTFLAG_LEFT_MOUSE_BUTTON = 1<<4
+							_ = s.ctrl.SendMouse(proto.MouseMove, proto.MouseButtonLeft, x, y, 16, 0)
 						} else {
 							_ = s.ctrl.SendMouse(proto.MouseMove, proto.MouseButtonLeft, x, y, 0, 0)
 						}
@@ -232,23 +258,114 @@ func (r *focusRender) HandleText(t string) {
 	}
 }
 
+func (r *focusRender) HandleComposition(c *input.Composition) {
+	if r.ctrl == nil {
+		return
+	}
+	if c == nil || c.Text == "" {
+		_ = r.ctrl.IMECancel()
+		return
+	}
+	_ = r.ctrl.IMESetComposition(c.Text)
+}
+
 func (f focusTarget) Key() core.Key            { return nil }
 func (f focusTarget) ChildWidget() core.Widget { return f.child }
 func (f focusTarget) CreateRenderObject() core.RenderObject {
-	return &focusRender{
-		ctrl: f.ctrl,
-		RenderFocus: layout.RenderFocus{
-			Enabled: true,
-			OnFocusChange: func(on bool) {
-				if f.ctrl != nil {
-					_ = f.ctrl.SendFocus(on)
-				}
-			},
+	fr := &focusRender{ctrl: f.ctrl}
+	fr.RenderFocus = layout.RenderFocus{
+		Enabled: true,
+		OnFocusChange: func(on bool) {
+			if fr.ctrl != nil {
+				_ = fr.ctrl.SendFocus(on)
+			}
+		},
+		OnKey: func(e *core.KeyEvent) bool {
+			return handleFocusKey(fr.ctrl, e)
 		},
 	}
+	return fr
 }
 func (f focusTarget) UpdateRenderObject(ro core.RenderObject) {
 	if fr, ok := ro.(*focusRender); ok {
 		fr.ctrl = f.ctrl
+	}
+}
+
+func handleFocusKey(ctrl *Controller, e *core.KeyEvent) bool {
+	if ctrl == nil || e == nil {
+		return false
+	}
+	// Let Tab traverse native Gowaku focus unless Ctrl/Alt is held.
+	if e.Key == input.KeyTab {
+		return false
+	}
+	// Handle standard clipboard & selection shortcuts (Ctrl/Cmd + C/X/V/A).
+	if e.Modifiers.Has(input.ModCtrl) || e.Modifiers.Has(input.ModSuper) {
+		switch e.Key {
+		case input.KeyC:
+			_ = ctrl.Copy()
+			return true
+		case input.KeyX:
+			_ = ctrl.Cut()
+			return true
+		case input.KeyV:
+			_ = ctrl.Paste()
+			return true
+		case input.KeyA:
+			_ = ctrl.SelectAll()
+			return true
+		}
+	}
+	vk := mapVirtualKey(e.Key)
+	if vk == 0 {
+		return false
+	}
+	var cefMods uint32
+	if e.Modifiers.Has(input.ModShift) {
+		cefMods |= 1 << 1
+	}
+	if e.Modifiers.Has(input.ModCtrl) {
+		cefMods |= 1 << 2
+	}
+	if e.Modifiers.Has(input.ModAlt) {
+		cefMods |= 1 << 3
+	}
+	if e.Modifiers.Has(input.ModSuper) {
+		cefMods |= 1 << 7
+	}
+	_ = ctrl.SendKey(proto.KeyDown, vk, cefMods)
+	_ = ctrl.SendKey(proto.KeyUp, vk, cefMods)
+	return true
+}
+
+func mapVirtualKey(k input.KeyCode) int {
+	switch k {
+	case input.KeyBackspace:
+		return 0x08
+	case input.KeyEnter:
+		return 0x0D
+	case input.KeyEscape:
+		return 0x1B
+	case input.KeyLeft:
+		return 0x25
+	case input.KeyUp:
+		return 0x26
+	case input.KeyRight:
+		return 0x27
+	case input.KeyDown:
+		return 0x28
+	case input.KeyHome:
+		return 0x24
+	case input.KeyEnd:
+		return 0x23
+	case input.KeyPageUp:
+		return 0x21
+	case input.KeyPageDown:
+		return 0x22
+	case input.KeyDelete:
+		return 0x2E
+	default:
+		return 0
 	}
 }

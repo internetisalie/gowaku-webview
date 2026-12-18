@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -33,6 +34,12 @@
 #define MAX_CONTROL_BYTES (16u * 1024u * 1024u)
 #define FRAME_MAGIC 0x31465747u /* "GWF1" */
 #define PIXEL_FORMAT_BGRA8888 1u
+#define PIXEL_FORMAT_DIRTY_BGRA8888 2u
+#define PIXEL_FORMAT_SHM_DIRTY 3u
+
+#define TRANSPORT_PIPE_FULL 0u
+#define TRANSPORT_PIPE_DIRTY 1u
+#define TRANSPORT_SHM_DIRTY 2u
 
 typedef struct session_s session_t;
 
@@ -74,6 +81,12 @@ struct session_s {
     int ready;
     int closed;
     int closing;
+    uint32_t transport_mode;
+    uint8_t *shm_ptr;
+    size_t shm_size;
+    size_t shm_slot_size;
+    uint32_t shm_slot_idx;
+    uint32_t last_painted_size_gen;
 
     client_wrap_t client;
     render_wrap_t render;
@@ -265,8 +278,6 @@ static void CEF_CALLBACK render_on_paint(
     int height
 ) {
     (void)b;
-    (void)dirty_count;
-    (void)dirty_rects;
     if (type != PET_VIEW || width <= 0 || height <= 0) return;
 
     render_wrap_t *w = (render_wrap_t *)self;
@@ -277,6 +288,100 @@ static void CEF_CALLBACK render_on_paint(
     float sc = s->scale > 0.0f ? s->scale : 1.0f;
     memcpy(&scale_bits, &sc, sizeof(scale_bits));
 
+    size_t frame_bytes = (size_t)width * (size_t)height * 4u;
+    int need_full = (s->last_painted_size_gen != s->size_gen) || (dirty_count == 0) || (dirty_rects == NULL);
+    cef_rect_t full_rect = {0, 0, width, height};
+    const cef_rect_t *rects = need_full ? &full_rect : dirty_rects;
+    size_t rcount = need_full ? 1 : dirty_count;
+    s->last_painted_size_gen = s->size_gen;
+
+    /* Mode 2: POSIX Shared Memory + dirty rects (zero pixel bytes over pipe). */
+    if (s->transport_mode == TRANSPORT_SHM_DIRTY && s->shm_ptr != NULL && frame_bytes <= s->shm_slot_size) {
+        uint32_t slot = s->shm_slot_idx & 1u;
+        s->shm_slot_idx++;
+        uint32_t slot_offset = (uint32_t)(slot * s->shm_slot_size);
+        uint8_t *dst_base = s->shm_ptr + slot_offset;
+        const uint8_t *src_base = (const uint8_t *)buffer;
+        size_t stride = (size_t)width * 4u;
+        for (size_t i = 0; i < rcount; i++) {
+            int rx = rects[i].x, ry = rects[i].y, rw = rects[i].width, rh = rects[i].height;
+            if (rx < 0) { rw += rx; rx = 0; }
+            if (ry < 0) { rh += ry; ry = 0; }
+            if (rx + rw > width) rw = width - rx;
+            if (ry + rh > height) rh = height - ry;
+            if (rw <= 0 || rh <= 0) continue;
+            size_t row_bytes = (size_t)rw * 4u;
+            for (int row = 0; row < rh; row++) {
+                size_t off = (size_t)(ry + row) * stride + (size_t)rx * 4u;
+                memcpy(dst_base + off, src_base + off, row_bytes);
+            }
+        }
+        uint32_t hdr[9] = {
+            FRAME_MAGIC, s->size_gen, s->nav_gen,
+            (uint32_t)width, (uint32_t)height, scale_bits,
+            PIXEL_FORMAT_SHM_DIRTY, slot_offset, (uint32_t)rcount,
+        };
+        if (write_all(s->frame_out_fd, hdr, sizeof(hdr)) != 0) {
+            s->closing = 1;
+            return;
+        }
+        for (size_t i = 0; i < rcount; i++) {
+            uint32_t r[4] = {
+                (uint32_t)(rects[i].x < 0 ? 0 : rects[i].x),
+                (uint32_t)(rects[i].y < 0 ? 0 : rects[i].y),
+                (uint32_t)(rects[i].width < 0 ? 0 : rects[i].width),
+                (uint32_t)(rects[i].height < 0 ? 0 : rects[i].height),
+            };
+            if (r[0] + r[2] > (uint32_t)width) r[2] = (uint32_t)width - r[0];
+            if (r[1] + r[3] > (uint32_t)height) r[3] = (uint32_t)height - r[1];
+            if (write_all(s->frame_out_fd, r, sizeof(r)) != 0) {
+                s->closing = 1;
+                return;
+            }
+        }
+        return;
+    }
+
+    /* Mode 1: Dirty rectangles over pipe (only changed pixels). */
+    if (s->transport_mode == TRANSPORT_PIPE_DIRTY) {
+        uint32_t hdr[8] = {
+            FRAME_MAGIC, s->size_gen, s->nav_gen,
+            (uint32_t)width, (uint32_t)height, scale_bits,
+            PIXEL_FORMAT_DIRTY_BGRA8888, (uint32_t)rcount,
+        };
+        if (write_all(s->frame_out_fd, hdr, sizeof(hdr)) != 0) {
+            s->closing = 1;
+            return;
+        }
+        const uint8_t *src_base = (const uint8_t *)buffer;
+        size_t stride = (size_t)width * 4u;
+        for (size_t i = 0; i < rcount; i++) {
+            int rx = rects[i].x < 0 ? 0 : rects[i].x;
+            int ry = rects[i].y < 0 ? 0 : rects[i].y;
+            int rw = rects[i].width;
+            int rh = rects[i].height;
+            if (rx + rw > width) rw = width - rx;
+            if (ry + rh > height) rh = height - ry;
+            if (rw < 0) rw = 0;
+            if (rh < 0) rh = 0;
+            uint32_t r[4] = {(uint32_t)rx, (uint32_t)ry, (uint32_t)rw, (uint32_t)rh};
+            if (write_all(s->frame_out_fd, r, sizeof(r)) != 0) {
+                s->closing = 1;
+                return;
+            }
+            size_t row_bytes = (size_t)rw * 4u;
+            for (int row = 0; row < rh; row++) {
+                size_t off = (size_t)(ry + row) * stride + (size_t)rx * 4u;
+                if (write_all(s->frame_out_fd, src_base + off, row_bytes) != 0) {
+                    s->closing = 1;
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    /* Mode 0 (default): Full BGRA frame over pipe. */
     uint32_t hdr[7] = {
         FRAME_MAGIC,
         s->size_gen,
@@ -287,9 +392,40 @@ static void CEF_CALLBACK render_on_paint(
         PIXEL_FORMAT_BGRA8888,
     };
     if (write_all(s->frame_out_fd, hdr, sizeof(hdr)) != 0 ||
-        write_all(s->frame_out_fd, buffer, (size_t)width * (size_t)height * 4u) != 0) {
+        write_all(s->frame_out_fd, buffer, frame_bytes) != 0) {
         s->closing = 1;
     }
+}
+
+static int CEF_CALLBACK display_on_cursor_change(
+    cef_display_handler_t *self,
+    cef_browser_t *b,
+    cef_cursor_handle_t cursor,
+    cef_cursor_type_t type,
+    const cef_cursor_info_t *custom_cursor_info
+) {
+    (void)b;
+    (void)cursor;
+    (void)custom_cursor_info;
+    display_wrap_t *w = (display_wrap_t *)self;
+    if (!w->sess->ready || w->sess->closing) return 0;
+    gowaku_webview_v1_CursorType ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_POINTER;
+    switch (type) {
+    case CT_HAND: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_HAND; break;
+    case CT_IBEAM: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_IBEAM; break;
+    case CT_CROSS: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_CROSS; break;
+    case CT_MOVE: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_MOVE; break;
+    case CT_EASTWESTRESIZE: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_EW_RESIZE; break;
+    case CT_NORTHSOUTHRESIZE: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_NS_RESIZE; break;
+    case CT_NOTALLOWED: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_NOT_ALLOWED; break;
+    case CT_WAIT: ct = gowaku_webview_v1_CursorType_CURSOR_TYPE_WAIT; break;
+    default: break;
+    }
+    gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+    msg.which_payload = gowaku_webview_v1_HelperMessage_cursor_tag;
+    msg.payload.cursor.cursor = ct;
+    (void)send_helper_msg(w->sess, &msg);
+    return 0;
 }
 
 /* cef_display_handler_t callbacks */
@@ -545,6 +681,51 @@ static void handle_host_message(session_t *s, const gowaku_webview_v1_HostMessag
             h->close_browser(h, 1);
         }
         break;
+    case gowaku_webview_v1_HostMessage_set_hidden_tag:
+        h->was_hidden(h, msg->payload.set_hidden.hidden ? 1 : 0);
+        break;
+    case gowaku_webview_v1_HostMessage_clipboard_tag: {
+        cef_frame_t *f = b->get_focused_frame(b);
+        if (!f) f = b->get_main_frame(b);
+        if (f) {
+            switch (msg->payload.clipboard.action) {
+            case gowaku_webview_v1_ClipboardAction_CLIPBOARD_ACTION_COPY: f->copy(f); break;
+            case gowaku_webview_v1_ClipboardAction_CLIPBOARD_ACTION_CUT: f->cut(f); break;
+            case gowaku_webview_v1_ClipboardAction_CLIPBOARD_ACTION_PASTE: f->paste(f); break;
+            case gowaku_webview_v1_ClipboardAction_CLIPBOARD_ACTION_SELECT_ALL: f->select_all(f); break;
+            default: break;
+            }
+            f->base.release(&f->base);
+        }
+        break;
+    }
+    case gowaku_webview_v1_HostMessage_ime_tag: {
+        const gowaku_webview_v1_IMEEvent *ie = &msg->payload.ime;
+        cef_range_t replace_range = {(uint32_t)-1, (uint32_t)-1};
+        switch (ie->kind) {
+        case gowaku_webview_v1_IMEKind_IME_KIND_SET_COMPOSITION: {
+            cef_string_t txt = {0};
+            cef_str_from_utf8(ie->text ? ie->text : "", &txt);
+            cef_range_t sel = {(uint32_t)txt.length, (uint32_t)txt.length};
+            h->ime_set_composition(h, &txt, 0, NULL, &replace_range, &sel);
+            cef_string_clear(&txt);
+            break;
+        }
+        case gowaku_webview_v1_IMEKind_IME_KIND_COMMIT: {
+            cef_string_t txt = {0};
+            cef_str_from_utf8(ie->text ? ie->text : "", &txt);
+            h->ime_commit_text(h, &txt, &replace_range, 0);
+            cef_string_clear(&txt);
+            break;
+        }
+        case gowaku_webview_v1_IMEKind_IME_KIND_CANCEL:
+            h->ime_cancel_composition(h);
+            break;
+        default:
+            break;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -642,6 +823,21 @@ int main(int argc, char **argv) {
     if (init_msg.payload.init.height > 0) s->height = init_msg.payload.init.height;
     if (init_msg.payload.init.scale > 0.0f) s->scale = init_msg.payload.init.scale;
     if (init_msg.payload.init.size_gen > 0) s->size_gen = init_msg.payload.init.size_gen;
+    s->transport_mode = init_msg.payload.init.transport_mode;
+    if (s->transport_mode == TRANSPORT_SHM_DIRTY &&
+        init_msg.payload.init.shm_name && init_msg.payload.init.shm_name[0] != '\0' &&
+        init_msg.payload.init.shm_size >= 8192u) {
+        int sfd = shm_open(init_msg.payload.init.shm_name, O_RDWR, 0);
+        if (sfd >= 0) {
+            void *p = mmap(NULL, init_msg.payload.init.shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+            close(sfd);
+            if (p != MAP_FAILED) {
+                s->shm_ptr = (uint8_t *)p;
+                s->shm_size = init_msg.payload.init.shm_size;
+                s->shm_slot_size = s->shm_size / 2u;
+            }
+        }
+    }
 
     cef_settings_t settings = {.size = sizeof(settings), .windowless_rendering_enabled = 1, .no_sandbox = 1};
     if (init_msg.payload.init.cache_dir && init_msg.payload.init.cache_dir[0] != '\0') {
@@ -694,6 +890,7 @@ int main(int argc, char **argv) {
     init_base(&s->display.base.base, sizeof(s->display.base));
     s->display.sess = s;
     s->display.base.on_title_change = display_on_title;
+    s->display.base.on_cursor_change = display_on_cursor_change;
 
     init_base(&s->load.base.base, sizeof(s->load.base));
     s->load.sess = s;
@@ -778,6 +975,7 @@ int main(int argc, char **argv) {
     if (s->host) s->host->base.release(&s->host->base);
     if (s->browser) s->browser->base.release(&s->browser->base);
     cef_shutdown();
+    if (s->shm_ptr) munmap(s->shm_ptr, s->shm_size);
     close(s->ctrl_out_fd);
     close(s->frame_out_fd);
     free(s);

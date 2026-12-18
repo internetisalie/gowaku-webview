@@ -32,6 +32,33 @@ enum KeyKind {
   KEY_KIND_UP = 2;
 }
 
+enum ClipboardAction {
+  CLIPBOARD_ACTION_UNSPECIFIED = 0;
+  CLIPBOARD_ACTION_COPY = 1;
+  CLIPBOARD_ACTION_CUT = 2;
+  CLIPBOARD_ACTION_PASTE = 3;
+  CLIPBOARD_ACTION_SELECT_ALL = 4;
+}
+
+enum IMEKind {
+  IME_KIND_UNSPECIFIED = 0;
+  IME_KIND_SET_COMPOSITION = 1;
+  IME_KIND_COMMIT = 2;
+  IME_KIND_CANCEL = 3;
+}
+
+enum CursorType {
+  CURSOR_TYPE_POINTER = 0;
+  CURSOR_TYPE_HAND = 1;
+  CURSOR_TYPE_IBEAM = 2;
+  CURSOR_TYPE_CROSS = 3;
+  CURSOR_TYPE_MOVE = 4;
+  CURSOR_TYPE_EW_RESIZE = 5;
+  CURSOR_TYPE_NS_RESIZE = 6;
+  CURSOR_TYPE_NOT_ALLOWED = 7;
+  CURSOR_TYPE_WAIT = 8;
+}
+
 message Init {
   uint32 protocol_version = 1;
   uint32 size_gen = 2;
@@ -39,6 +66,9 @@ message Init {
   uint32 height = 4;
   float scale = 5;
   string cache_dir = 6;
+  uint32 transport_mode = 7;
+  string shm_name = 8;
+  uint32 shm_size = 9;
 }
 
 message LoadURL {
@@ -96,6 +126,19 @@ message FocusEvent {
 
 message Close {}
 
+message SetHidden {
+  bool hidden = 1;
+}
+
+message ClipboardEvent {
+  ClipboardAction action = 1;
+}
+
+message IMEEvent {
+  IMEKind kind = 1;
+  string text = 2;
+}
+
 message HostMessage {
   oneof payload {
     Init init = 1;
@@ -109,6 +152,9 @@ message HostMessage {
     KeyEvent key = 9;
     FocusEvent focus = 10;
     Close close = 11;
+    SetHidden set_hidden = 12;
+    ClipboardEvent clipboard = 13;
+    IMEEvent ime = 14;
   }
 }
 
@@ -148,6 +194,10 @@ message FatalEvent {
   string message = 2;
 }
 
+message CursorEvent {
+  CursorType cursor = 1;
+}
+
 message HelperMessage {
   oneof payload {
     Hello hello = 1;
@@ -158,5 +208,6 @@ message HelperMessage {
     LoadErrorEvent load_error = 6;
     ClosedEvent closed = 7;
     FatalEvent fatal = 8;
+    CursorEvent cursor = 9;
   }
 }

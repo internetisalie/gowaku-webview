@@ -25,38 +25,65 @@ var (
 	ErrSessionClosed = errors.New("webview session closed")
 )
 
-// Config configures a single helper session.
-type Config struct {
-	HelperPath string
-	HelperArgs []string
-	HelperEnv  []string
-	Width      uint32
-	Height     uint32
-	Scale      float32
-	CacheDir   string
-	Stderr     io.Writer
-	OnFrame    func(img *image.RGBA, width, height int, scale float32)
-	OnEvent    func(msg proto.HelperMessage)
+// DefaultSHMSize is 32 MiB (two 16 MiB double-buffered slots, up to 2560x1600 BGRA).
+const DefaultSHMSize uint32 = 32 * 1024 * 1024
+
+// Stats reports transport throughput and frame coalescing counters.
+type Stats struct {
+	FramesReceived uint64
+	FramesDropped  uint64
+	PipeBytes      uint64
 }
 
-// Session owns one native helper process and its two IPC pipes.
+// Config configures a single helper session.
+type Config struct {
+	HelperPath    string
+	HelperArgs    []string
+	HelperEnv     []string
+	Width         uint32
+	Height        uint32
+	Scale         float32
+	CacheDir      string
+	TransportMode proto.TransportMode
+	SHMSize       uint32
+	Stderr        io.Writer
+	OnFrame       func(img *image.RGBA, width, height int, scale float32)
+	OnEvent       func(msg proto.HelperMessage)
+	OnCrash       func(err error)
+}
+
+// Session owns one native helper process, its two IPC pipes, and optional SHM region.
 type Session struct {
 	cmd       *exec.Cmd
 	ctrlIn    io.WriteCloser
 	ctrlOut   io.ReadCloser
 	frameOut  *os.File
 	tempCache string
+	shm       *shmRegion
 
 	writeMu sync.Mutex
 	sizeGen atomic.Uint32
 	navGen  atomic.Uint32
 	closed  atomic.Bool
+	closing atomic.Bool // true when Close() was requested by host
+
+	framesReceived atomic.Uint64
+	framesDropped  atomic.Uint64
+	pipeBytes      atomic.Uint64
+
+	// Bounded 1-slot frame coalescing buffer so slow UI never blocks CEF on_paint.
+	frameMu      sync.Mutex
+	pendingFrame *proto.Frame
+	frameNotify  chan struct{}
 
 	onFrame func(img *image.RGBA, width, height int, scale float32)
 	onEvent func(msg proto.HelperMessage)
+	onCrash func(err error)
 
 	cefVersion string
 	done       chan struct{}
+	waitOnce   sync.Once
+	waitErr    error
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -107,22 +134,46 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		scale = 1.0
 	}
 
+	var shm *shmRegion
+	var shmName string
+	var shmSize uint32
+	if cfg.TransportMode == proto.TransportSHMDirty {
+		sz := cfg.SHMSize
+		if sz == 0 {
+			sz = DefaultSHMSize
+		}
+		shm, err = createSHM(sz)
+		if err != nil {
+			return nil, err
+		}
+		if shm != nil {
+			shmName = shm.name
+			shmSize = sz
+		}
+	}
+
 	cacheDir := cfg.CacheDir
 	var tempCache string
 	if cacheDir == "" {
 		dir, mkErr := os.MkdirTemp("", "gowaku-webview-cache-")
 		if mkErr != nil {
+			shm.Close()
 			return nil, fmt.Errorf("create temp cache dir: %w", mkErr)
 		}
 		cacheDir = dir
 		tempCache = dir
 	}
 
-	frameR, frameW, err := os.Pipe()
-	if err != nil {
+	cleanupOnErr := func() {
+		shm.Close()
 		if tempCache != "" {
 			_ = os.RemoveAll(tempCache)
 		}
+	}
+
+	frameR, frameW, err := os.Pipe()
+	if err != nil {
+		cleanupOnErr()
 		return nil, fmt.Errorf("create frame pipe: %w", err)
 	}
 
@@ -142,9 +193,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 	if err != nil {
 		_ = frameR.Close()
 		_ = frameW.Close()
-		if tempCache != "" {
-			_ = os.RemoveAll(tempCache)
-		}
+		cleanupOnErr()
 		return nil, fmt.Errorf("stdin pipe: %w", err)
 	}
 	ctrlOut, err := cmd.StdoutPipe()
@@ -152,9 +201,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		_ = ctrlIn.Close()
 		_ = frameR.Close()
 		_ = frameW.Close()
-		if tempCache != "" {
-			_ = os.RemoveAll(tempCache)
-		}
+		cleanupOnErr()
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 
@@ -163,34 +210,34 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		_ = ctrlOut.Close()
 		_ = frameR.Close()
 		_ = frameW.Close()
-		if tempCache != "" {
-			_ = os.RemoveAll(tempCache)
-		}
+		cleanupOnErr()
 		return nil, fmt.Errorf("start helper %q: %w", helperPath, err)
 	}
-	// Parent closes its copy of the child's write end so EOF arrives if child exits.
 	_ = frameW.Close()
 
 	s := &Session{
-		cmd:       cmd,
-		ctrlIn:    ctrlIn,
-		ctrlOut:   ctrlOut,
-		frameOut:  frameR,
-		tempCache: tempCache,
-		onFrame:   cfg.OnFrame,
-		onEvent:   cfg.OnEvent,
-		done:      make(chan struct{}),
+		cmd:         cmd,
+		ctrlIn:      ctrlIn,
+		ctrlOut:     ctrlOut,
+		frameOut:    frameR,
+		tempCache:   tempCache,
+		shm:         shm,
+		frameNotify: make(chan struct{}, 1),
+		onFrame:     cfg.OnFrame,
+		onEvent:     cfg.OnEvent,
+		onCrash:     cfg.OnCrash,
+		done:        make(chan struct{}),
 	}
 	s.sizeGen.Store(1)
 
 	ctrlReader := bufio.NewReaderSize(ctrlOut, 64*1024)
-	if err := s.handshake(ctx, ctrlReader, width, height, scale, cacheDir); err != nil {
+	if err := s.handshake(ctx, ctrlReader, width, height, scale, cacheDir, cfg.TransportMode, shmName, shmSize); err != nil {
 		_ = s.killAndWait()
 		return nil, err
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		s.readControlLoop(ctrlReader)
@@ -200,15 +247,49 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		s.readFrameLoop()
 	}()
 	go func() {
+		defer wg.Done()
+		s.deliverFrameLoop()
+	}()
+	go func() {
 		wg.Wait()
 		close(s.done)
+		// If the helper died unexpectedly (without host Close()), surface crash.
+		if !s.closing.Load() {
+			s.closed.Store(true)
+			waitErr := s.waitCmd()
+			s.shm.Close()
+			if s.tempCache != "" {
+				_ = os.RemoveAll(s.tempCache)
+			}
+			if s.onCrash != nil {
+				if waitErr == nil {
+					waitErr = errors.New("webview helper exited unexpectedly")
+				}
+				s.onCrash(waitErr)
+			}
+		}
 	}()
 
 	return s, nil
 }
 
-func (s *Session) handshake(ctx context.Context, r io.Reader, width, height uint32, scale float32, cacheDir string) error {
-	// Read Hello with context deadline enforcement.
+func (s *Session) waitCmd() error {
+	s.waitOnce.Do(func() {
+		s.waitErr = s.cmd.Wait()
+	})
+	return s.waitErr
+}
+
+func (s *Session) handshake(
+	ctx context.Context,
+	r io.Reader,
+	width, height uint32,
+	scale float32,
+	cacheDir string,
+	mode proto.TransportMode,
+	shmName string,
+	shmSize uint32,
+) error {
 	type readRes struct {
 		msg proto.HelperMessage
 		err error
@@ -248,7 +329,6 @@ func (s *Session) handshake(ctx context.Context, r io.Reader, width, height uint
 	}
 	s.cefVersion = helloMsg.Hello.CEFVersion
 
-	// Send Init.
 	initMsg := proto.HostMessage{
 		Init: &proto.Init{
 			ProtocolVersion: proto.ProtocolVersion,
@@ -257,13 +337,15 @@ func (s *Session) handshake(ctx context.Context, r io.Reader, width, height uint
 			Height:          height,
 			Scale:           scale,
 			CacheDir:        cacheDir,
+			TransportMode:   mode,
+			SHMName:         shmName,
+			SHMSize:         shmSize,
 		},
 	}
 	if err := s.send(&initMsg); err != nil {
 		return fmt.Errorf("send init: %w", err)
 	}
 
-	// Wait for Ready (or Fatal), tolerating early lifecycle events emitted during browser creation.
 	for {
 		readyMsg, err := readOne()
 		if err != nil {
@@ -281,15 +363,21 @@ func (s *Session) handshake(ctx context.Context, r io.Reader, width, height uint
 	}
 }
 
-// CEFVersion returns the CEF version reported by the helper during handshake.
 func (s *Session) CEFVersion() string { return s.cefVersion }
 
-// PID returns the helper process ID.
 func (s *Session) PID() int {
 	if s.cmd != nil && s.cmd.Process != nil {
 		return s.cmd.Process.Pid
 	}
 	return 0
+}
+
+func (s *Session) Stats() Stats {
+	return Stats{
+		FramesReceived: s.framesReceived.Load(),
+		FramesDropped:  s.framesDropped.Load(),
+		PipeBytes:      s.pipeBytes.Load(),
+	}
 }
 
 func (s *Session) send(msg *proto.HostMessage) error {
@@ -350,6 +438,18 @@ func (s *Session) SendFocus(focused bool) error {
 	return s.send(&proto.HostMessage{Focus: &proto.FocusEvent{Focused: focused}})
 }
 
+func (s *Session) SetHidden(hidden bool) error {
+	return s.send(&proto.HostMessage{SetHidden: &proto.SetHidden{Hidden: hidden}})
+}
+
+func (s *Session) SendClipboard(action proto.ClipboardAction) error {
+	return s.send(&proto.HostMessage{Clipboard: &proto.ClipboardEvent{Action: action}})
+}
+
+func (s *Session) SendIME(kind proto.IMEKind, text string) error {
+	return s.send(&proto.HostMessage{IME: &proto.IMEEvent{Kind: kind, Text: text}})
+}
+
 func (s *Session) readControlLoop(r io.Reader) {
 	for {
 		raw, err := proto.ReadControl(r)
@@ -373,17 +473,47 @@ func (s *Session) readControlLoop(r io.Reader) {
 }
 
 func (s *Session) readFrameLoop() {
+	defer close(s.frameNotify)
 	r := bufio.NewReaderSize(s.frameOut, 256*1024)
+	var prev *image.RGBA
+	var shmData []byte
+	if s.shm != nil {
+		shmData = s.shm.data
+	}
 	for {
-		f, err := proto.ReadFrame(r)
+		f, err := proto.ReadFrameInto(r, prev, shmData)
 		if err != nil {
 			return
 		}
-		// Discard stale frames after resize, navigation, or disposal.
+		s.pipeBytes.Add(uint64(f.PipeBytes))
 		if s.closed.Load() {
 			return
 		}
+		prev = f.Image
 		if f.SizeGen < s.sizeGen.Load() || f.NavGen < s.navGen.Load() {
+			continue
+		}
+		s.framesReceived.Add(1)
+		s.frameMu.Lock()
+		if s.pendingFrame != nil {
+			s.framesDropped.Add(1)
+		}
+		s.pendingFrame = f
+		s.frameMu.Unlock()
+		select {
+		case s.frameNotify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Session) deliverFrameLoop() {
+	for range s.frameNotify {
+		s.frameMu.Lock()
+		f := s.pendingFrame
+		s.pendingFrame = nil
+		s.frameMu.Unlock()
+		if f == nil || s.closed.Load() {
 			continue
 		}
 		if s.onFrame != nil {
@@ -395,7 +525,7 @@ func (s *Session) readFrameLoop() {
 // Close gracefully shuts down the helper and ensures no subprocesses remain.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
-		// Send Close before marking closed so the helper shuts down CEF cleanly.
+		s.closing.Store(true)
 		payload := proto.MarshalHost(nil, &proto.HostMessage{Close: &proto.Close{}})
 		s.writeMu.Lock()
 		_ = proto.WriteControl(s.ctrlIn, payload)
@@ -405,7 +535,7 @@ func (s *Session) Close() error {
 
 		waitCh := make(chan error, 1)
 		go func() {
-			waitCh <- s.cmd.Wait()
+			waitCh <- s.waitCmd()
 		}()
 
 		select {
@@ -418,6 +548,7 @@ func (s *Session) Close() error {
 		_ = s.ctrlOut.Close()
 		_ = s.frameOut.Close()
 		<-s.done
+		s.shm.Close()
 		if s.tempCache != "" {
 			_ = os.RemoveAll(s.tempCache)
 		}
@@ -426,12 +557,14 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) killAndWait() error {
+	s.closing.Store(true)
 	s.closed.Store(true)
 	_ = s.ctrlIn.Close()
 	_ = s.ctrlOut.Close()
 	_ = s.frameOut.Close()
 	s.killProcessGroup()
-	err := s.cmd.Wait()
+	err := s.waitCmd()
+	s.shm.Close()
 	if s.tempCache != "" {
 		_ = os.RemoveAll(s.tempCache)
 	}
@@ -443,7 +576,6 @@ func (s *Session) killProcessGroup() {
 		return
 	}
 	pid := s.cmd.Process.Pid
-	// Kill entire process group (helper + CEF renderer/GPU/utility children).
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	time.Sleep(100 * time.Millisecond)
 	_ = syscall.Kill(-pid, syscall.SIGKILL)

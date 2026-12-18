@@ -13,6 +13,33 @@ import (
 // ErrIncompatibleHelper indicates the native helper binary uses a different IPC protocol version.
 var ErrIncompatibleHelper = ipc.ErrIncompatibleHelper
 
+// TransportMode selects how rendered frames travel from helper to host.
+type TransportMode = proto.TransportMode
+
+const (
+	TransportPipeFull  = proto.TransportPipeFull
+	TransportPipeDirty = proto.TransportPipeDirty
+	TransportSHMDirty  = proto.TransportSHMDirty
+)
+
+// CursorType identifies the cursor shape requested by the page.
+type CursorType = proto.CursorType
+
+const (
+	CursorPointer    = proto.CursorPointer
+	CursorHand       = proto.CursorHand
+	CursorIBeam      = proto.CursorIBeam
+	CursorCross      = proto.CursorCross
+	CursorMove       = proto.CursorMove
+	CursorEWResize   = proto.CursorEWResize
+	CursorNSResize   = proto.CursorNSResize
+	CursorNotAllowed = proto.CursorNotAllowed
+	CursorWait       = proto.CursorWait
+)
+
+// Stats reports transport throughput and frame coalescing counters.
+type Stats = ipc.Stats
+
 // LoadingState reports navigation loading and history availability.
 type LoadingState struct {
 	Loading      bool
@@ -37,6 +64,8 @@ const (
 	EventLoadError
 	EventClosed
 	EventFatal
+	EventCursor
+	EventCrashed
 )
 
 // Event is emitted by a Controller when the browser reports state changes.
@@ -46,8 +75,10 @@ type Event struct {
 	URL       string
 	Loading   LoadingState
 	LoadError LoadError
+	Cursor    CursorType
 	FatalCode int
 	FatalMsg  string
+	CrashErr  error
 }
 
 // Option configures a Controller.
@@ -57,6 +88,7 @@ type controllerConfig struct {
 	helperPath string
 	cacheDir   string
 	scale      float32
+	transport  TransportMode
 	stderr     io.Writer
 }
 
@@ -75,6 +107,11 @@ func WithScale(scale float32) Option {
 	return func(c *controllerConfig) { c.scale = scale }
 }
 
+// WithTransport selects the frame delivery transport (PipeFull, PipeDirty, or SHMDirty).
+func WithTransport(mode TransportMode) Option {
+	return func(c *controllerConfig) { c.transport = mode }
+}
+
 // WithStderr redirects helper stderr diagnostics.
 func WithStderr(w io.Writer) Option {
 	return func(c *controllerConfig) { c.stderr = w }
@@ -84,22 +121,26 @@ func WithStderr(w io.Writer) Option {
 type Controller struct {
 	cfg controllerConfig
 
-	mu           sync.Mutex
-	session      *ipc.Session
-	closed       bool
-	width        uint32
-	height       uint32
-	scale        float32
-	pendingURL   string
-	pendingHTML  string
-	pendingBase  string
-	hasPending   bool
-	title        string
-	url          string
-	loading      LoadingState
-	frame        *image.RGBA
-	onFrame      func(*image.RGBA)
-	onEvent      func(Event)
+	mu          sync.Mutex
+	session     *ipc.Session
+	closed      bool
+	crashed     bool
+	hidden      bool
+	width       uint32
+	height      uint32
+	scale       float32
+	lastURL     string
+	lastHTML    string
+	lastBase    string
+	hasContent  bool
+	title       string
+	url         string
+	cursor      CursorType
+	loading     LoadingState
+	frame       *image.RGBA
+	frameScale  float32
+	onFrame     func(*image.RGBA)
+	onEvent     func(Event)
 }
 
 // NewController creates a new independent WebView controller.
@@ -142,15 +183,18 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 	c.width = uint32(width)
 	c.height = uint32(height)
 	c.scale = scale
+	c.crashed = false
 	cfg := ipc.Config{
-		HelperPath: c.cfg.helperPath,
-		Width:      c.width,
-		Height:     c.height,
-		Scale:      c.scale,
-		CacheDir:   c.cfg.cacheDir,
-		Stderr:     c.cfg.stderr,
-		OnFrame:    c.handleFrame,
-		OnEvent:    c.handleEvent,
+		HelperPath:    c.cfg.helperPath,
+		Width:         c.width,
+		Height:        c.height,
+		Scale:         c.scale,
+		CacheDir:      c.cfg.cacheDir,
+		TransportMode: c.cfg.transport,
+		Stderr:        c.cfg.stderr,
+		OnFrame:       c.handleFrame,
+		OnEvent:       c.handleEvent,
+		OnCrash:       c.handleCrash,
 	}
 	c.mu.Unlock()
 
@@ -166,14 +210,17 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 		return ipc.ErrSessionClosed
 	}
 	c.session = sess
-	hasPending := c.hasPending
-	pURL := c.pendingURL
-	pHTML := c.pendingHTML
-	pBase := c.pendingBase
-	c.hasPending = false
+	hasContent := c.hasContent
+	pURL := c.lastURL
+	pHTML := c.lastHTML
+	pBase := c.lastBase
+	hidden := c.hidden
 	c.mu.Unlock()
 
-	if hasPending {
+	if hidden {
+		_ = sess.SetHidden(true)
+	}
+	if hasContent {
 		if pHTML != "" {
 			_, _ = sess.LoadHTML(pHTML, pBase)
 		} else if pURL != "" {
@@ -183,13 +230,47 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 	return nil
 }
 
+// Recover restarts the helper process after an unexpected crash using the last size, scale, and URL/HTML.
+func (c *Controller) Recover(ctx context.Context) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ipc.ErrSessionClosed
+	}
+	old := c.session
+	c.session = nil
+	c.crashed = false
+	w, h, sc := int(c.width), int(c.height), c.scale
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return c.Start(ctx, w, h, sc)
+}
+
 func (c *Controller) handleFrame(img *image.RGBA, w, h int, scale float32) {
 	c.mu.Lock()
 	c.frame = img
+	c.frameScale = scale
 	fn := c.onFrame
 	c.mu.Unlock()
 	if fn != nil {
 		fn(img)
+	}
+}
+
+func (c *Controller) handleCrash(err error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.session = nil
+	c.crashed = true
+	fn := c.onEvent
+	c.mu.Unlock()
+	if fn != nil {
+		fn(Event{Kind: EventCrashed, CrashErr: err})
 	}
 }
 
@@ -223,6 +304,9 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 		ev = Event{Kind: EventClosed}
 	case msg.Fatal != nil:
 		ev = Event{Kind: EventFatal, FatalCode: int(msg.Fatal.Code), FatalMsg: msg.Fatal.Message}
+	case msg.Cursor != nil:
+		c.cursor = msg.Cursor.Cursor
+		ev = Event{Kind: EventCursor, Cursor: msg.Cursor.Cursor}
 	}
 	fn := c.onEvent
 	c.mu.Unlock()
@@ -231,73 +315,60 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 	}
 }
 
-// OnFrame sets a callback invoked whenever a fresh rendered frame arrives.
 func (c *Controller) OnFrame(fn func(*image.RGBA)) {
 	c.mu.Lock()
 	c.onFrame = fn
 	c.mu.Unlock()
 }
 
-// OnEvent sets a callback invoked on browser lifecycle and navigation events.
 func (c *Controller) OnEvent(fn func(Event)) {
 	c.mu.Lock()
 	c.onEvent = fn
 	c.mu.Unlock()
 }
 
-// LoadURL navigates the browser to url.
 func (c *Controller) LoadURL(url string) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return ipc.ErrSessionClosed
 	}
+	c.lastURL = url
+	c.lastHTML = ""
+	c.lastBase = ""
+	c.hasContent = true
 	sess := c.session
+	c.mu.Unlock()
 	if sess == nil {
-		c.pendingURL = url
-		c.pendingHTML = ""
-		c.pendingBase = ""
-		c.hasPending = true
-		c.mu.Unlock()
 		return nil
 	}
-	c.mu.Unlock()
 	_, err := sess.LoadURL(url)
 	return err
 }
 
-// LoadHTML loads caller-provided HTML with an optional baseURL.
 func (c *Controller) LoadHTML(html, baseURL string) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return ipc.ErrSessionClosed
 	}
+	c.lastHTML = html
+	c.lastBase = baseURL
+	c.lastURL = ""
+	c.hasContent = true
 	sess := c.session
+	c.mu.Unlock()
 	if sess == nil {
-		c.pendingHTML = html
-		c.pendingBase = baseURL
-		c.pendingURL = ""
-		c.hasPending = true
-		c.mu.Unlock()
 		return nil
 	}
-	c.mu.Unlock()
 	_, err := sess.LoadHTML(html, baseURL)
 	return err
 }
 
-// Back navigates back in session history.
-func (c *Controller) Back() error { return c.navigate(proto.NavigateBack) }
-
-// Forward navigates forward in session history.
+func (c *Controller) Back() error    { return c.navigate(proto.NavigateBack) }
 func (c *Controller) Forward() error { return c.navigate(proto.NavigateForward) }
-
-// Reload reloads the current document.
-func (c *Controller) Reload() error { return c.navigate(proto.NavigateReload) }
-
-// Stop stops the current load.
-func (c *Controller) Stop() error { return c.navigate(proto.NavigateStop) }
+func (c *Controller) Reload() error  { return c.navigate(proto.NavigateReload) }
+func (c *Controller) Stop() error    { return c.navigate(proto.NavigateStop) }
 
 func (c *Controller) navigate(a proto.NavigateAction) error {
 	c.mu.Lock()
@@ -309,7 +380,6 @@ func (c *Controller) navigate(a proto.NavigateAction) error {
 	return sess.Navigate(a)
 }
 
-// Resize updates the logical viewport dimensions and device scale factor.
 func (c *Controller) Resize(width, height int, scale float32) error {
 	if width <= 0 || height <= 0 {
 		return nil
@@ -339,7 +409,49 @@ func (c *Controller) Resize(width, height int, scale float32) error {
 	return err
 }
 
-// SendMouse forwards a logical-coordinate mouse event to the helper.
+// SetHidden pauses (hidden=true) or resumes (hidden=false) browser painting and timers.
+func (c *Controller) SetHidden(hidden bool) error {
+	c.mu.Lock()
+	c.hidden = hidden
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.SetHidden(hidden)
+}
+
+func (c *Controller) Copy() error      { return c.clipboard(proto.ClipboardCopy) }
+func (c *Controller) Cut() error       { return c.clipboard(proto.ClipboardCut) }
+func (c *Controller) Paste() error     { return c.clipboard(proto.ClipboardPaste) }
+func (c *Controller) SelectAll() error { return c.clipboard(proto.ClipboardSelectAll) }
+
+func (c *Controller) clipboard(a proto.ClipboardAction) error {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.SendClipboard(a)
+}
+
+func (c *Controller) IMESetComposition(text string) error {
+	return c.ime(proto.IMESetComposition, text)
+}
+func (c *Controller) IMECommit(text string) error { return c.ime(proto.IMECommit, text) }
+func (c *Controller) IMECancel() error            { return c.ime(proto.IMECancel, "") }
+
+func (c *Controller) ime(k proto.IMEKind, text string) error {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.SendIME(k, text)
+}
+
 func (c *Controller) SendMouse(kind proto.MouseKind, button proto.MouseButton, x, y int, modifiers uint32, clicks int) error {
 	c.mu.Lock()
 	sess := c.session
@@ -357,7 +469,6 @@ func (c *Controller) SendMouse(kind proto.MouseKind, button proto.MouseButton, x
 	})
 }
 
-// SendWheel forwards a logical-coordinate wheel event to the helper.
 func (c *Controller) SendWheel(x, y, deltaX, deltaY int, modifiers uint32) error {
 	c.mu.Lock()
 	sess := c.session
@@ -374,7 +485,6 @@ func (c *Controller) SendWheel(x, y, deltaX, deltaY int, modifiers uint32) error
 	})
 }
 
-// SendText forwards committed UTF-8 text to the helper.
 func (c *Controller) SendText(text string) error {
 	c.mu.Lock()
 	sess := c.session
@@ -385,7 +495,20 @@ func (c *Controller) SendText(text string) error {
 	return sess.SendText(text)
 }
 
-// SendFocus updates browser focus state.
+func (c *Controller) SendKey(kind proto.KeyKind, keyCode int, modifiers uint32) error {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.SendKey(proto.KeyEvent{
+		Kind:      kind,
+		KeyCode:   int32(keyCode),
+		Modifiers: modifiers,
+	})
+}
+
 func (c *Controller) SendFocus(focused bool) error {
 	c.mu.Lock()
 	sess := c.session
@@ -396,35 +519,55 @@ func (c *Controller) SendFocus(focused bool) error {
 	return sess.SendFocus(focused)
 }
 
-// Title returns the latest document title.
 func (c *Controller) Title() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.title
 }
 
-// URL returns the latest navigated URL.
 func (c *Controller) URL() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.url
 }
 
-// Loading returns the latest loading and history state.
+func (c *Controller) Cursor() CursorType {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cursor
+}
+
 func (c *Controller) Loading() LoadingState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.loading
 }
 
-// Frame returns the most recent rendered RGBA frame, if any.
 func (c *Controller) Frame() *image.RGBA {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.frame
 }
 
-// PID returns the helper process ID, or 0 if not running.
+func (c *Controller) FrameScale() float32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.frameScale <= 0 {
+		return 1.0
+	}
+	return c.frameScale
+}
+
+func (c *Controller) Stats() Stats {
+	c.mu.Lock()
+	sess := c.session
+	c.mu.Unlock()
+	if sess == nil {
+		return Stats{}
+	}
+	return sess.Stats()
+}
+
 func (c *Controller) PID() int {
 	c.mu.Lock()
 	sess := c.session
@@ -435,21 +578,24 @@ func (c *Controller) PID() int {
 	return sess.PID()
 }
 
-// Started reports whether the controller's helper session has been started.
 func (c *Controller) Started() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.session != nil
 }
 
-// Size returns the controller's last configured logical width and height.
+func (c *Controller) Crashed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.crashed
+}
+
 func (c *Controller) Size() (int, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return int(c.width), int(c.height)
 }
 
-// Close shuts down the helper session and terminates its browser processes.
 func (c *Controller) Close() error {
 	c.mu.Lock()
 	c.closed = true

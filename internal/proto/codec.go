@@ -33,6 +33,15 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if msg.Init.CacheDir != "" {
 			sub.AppendString(6, msg.Init.CacheDir)
 		}
+		if msg.Init.TransportMode != 0 {
+			sub.AppendUint32(7, uint32(msg.Init.TransportMode))
+		}
+		if msg.Init.SHMName != "" {
+			sub.AppendString(8, msg.Init.SHMName)
+		}
+		if msg.Init.SHMSize != 0 {
+			sub.AppendUint32(9, msg.Init.SHMSize)
+		}
 	case msg.LoadURL != nil:
 		sub := mm.AppendMessage(2)
 		if msg.LoadURL.NavGen != 0 {
@@ -131,6 +140,24 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		}
 	case msg.Close != nil:
 		_ = mm.AppendMessage(11)
+	case msg.SetHidden != nil:
+		sub := mm.AppendMessage(12)
+		if msg.SetHidden.Hidden {
+			sub.AppendBool(1, true)
+		}
+	case msg.Clipboard != nil:
+		sub := mm.AppendMessage(13)
+		if msg.Clipboard.Action != 0 {
+			sub.AppendUint32(1, uint32(msg.Clipboard.Action))
+		}
+	case msg.IME != nil:
+		sub := mm.AppendMessage(14)
+		if msg.IME.Kind != 0 {
+			sub.AppendUint32(1, uint32(msg.IME.Kind))
+		}
+		if msg.IME.Text != "" {
+			sub.AppendString(2, msg.IME.Text)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -198,6 +225,11 @@ func MarshalHelper(dst []byte, msg *HelperMessage) []byte {
 		if msg.Fatal.Message != "" {
 			sub.AppendString(2, msg.Fatal.Message)
 		}
+	case msg.Cursor != nil:
+		sub := mm.AppendMessage(9)
+		if msg.Cursor.Cursor != 0 {
+			sub.AppendUint32(1, uint32(msg.Cursor.Cursor))
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -257,6 +289,12 @@ func UnmarshalHelper(src []byte, out *HelperMessage) error {
 				return err
 			}
 			out.Fatal = f
+		case 9:
+			c := &CursorEvent{}
+			if err := unmarshalCursor(data, c); err != nil {
+				return err
+			}
+			out.Cursor = c
 		}
 	}
 	return nil
@@ -339,6 +377,24 @@ func UnmarshalHost(src []byte, out *HostMessage) error {
 			out.Focus = v
 		case 11:
 			out.Close = &Close{}
+		case 12:
+			v := &SetHidden{}
+			if err := unmarshalSetHidden(data, v); err != nil {
+				return err
+			}
+			out.SetHidden = v
+		case 13:
+			v := &ClipboardEvent{}
+			if err := unmarshalClipboard(data, v); err != nil {
+				return err
+			}
+			out.Clipboard = v
+		case 14:
+			v := &IMEEvent{}
+			if err := unmarshalIME(data, v); err != nil {
+				return err
+			}
+			out.IME = v
 		}
 	}
 	return nil
@@ -515,6 +571,18 @@ func unmarshalInit(src []byte, out *Init) error {
 		case 6:
 			if v, ok := fc.String(); ok {
 				out.CacheDir = string([]byte(v))
+			}
+		case 7:
+			if v, ok := fc.Uint32(); ok {
+				out.TransportMode = TransportMode(v)
+			}
+		case 8:
+			if v, ok := fc.String(); ok {
+				out.SHMName = string([]byte(v))
+			}
+		case 9:
+			if v, ok := fc.Uint32(); ok {
+				out.SHMSize = v
 			}
 		}
 	}
@@ -742,6 +810,79 @@ func unmarshalFocus(src []byte, out *FocusEvent) error {
 		if fc.FieldNum == 1 {
 			if v, ok := fc.Bool(); ok {
 				out.Focused = v
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalSetHidden(src []byte, out *SetHidden) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		if fc.FieldNum == 1 {
+			if v, ok := fc.Bool(); ok {
+				out.Hidden = v
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalClipboard(src []byte, out *ClipboardEvent) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		if fc.FieldNum == 1 {
+			if v, ok := fc.Uint32(); ok {
+				out.Action = ClipboardAction(v)
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalIME(src []byte, out *IMEEvent) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		switch fc.FieldNum {
+		case 1:
+			if v, ok := fc.Uint32(); ok {
+				out.Kind = IMEKind(v)
+			}
+		case 2:
+			if v, ok := fc.String(); ok {
+				out.Text = string([]byte(v))
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalCursor(src []byte, out *CursorEvent) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		if fc.FieldNum == 1 {
+			if v, ok := fc.Uint32(); ok {
+				out.Cursor = CursorType(v)
 			}
 		}
 	}
