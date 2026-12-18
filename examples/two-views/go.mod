@@ -1,6 +1,6 @@
 module github.com/internetisalie/gowaku-webview/examples/two-views
 
-go 1.26
+go 1.27.3
 
 require (
 	github.com/bankai-tensei/gowaku v0.3.0
