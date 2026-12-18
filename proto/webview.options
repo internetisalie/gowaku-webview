@@ -1,14 +1,20 @@
-# nanopb options: use dynamic allocation (PB_ENABLE_MALLOC) only for string fields.
+# nanopb options: use dynamic allocation (PB_ENABLE_MALLOC) only for string/bytes fields.
 gowaku.webview.v1.Init.cache_dir type:FT_POINTER
 gowaku.webview.v1.Init.shm_name type:FT_POINTER
+gowaku.webview.v1.Init.app_origin type:FT_POINTER
+gowaku.webview.v1.Init.allowed_origins type:FT_POINTER
 gowaku.webview.v1.LoadURL.url type:FT_POINTER
 gowaku.webview.v1.LoadHTML.html type:FT_POINTER
 gowaku.webview.v1.LoadHTML.base_url type:FT_POINTER
 gowaku.webview.v1.TextEvent.text type:FT_POINTER
 gowaku.webview.v1.IMEEvent.text type:FT_POINTER
+gowaku.webview.v1.ResourceResponse.mime_type type:FT_POINTER
+gowaku.webview.v1.ResourceResponse.body type:FT_POINTER
 gowaku.webview.v1.Hello.cef_version type:FT_POINTER
 gowaku.webview.v1.TitleEvent.title type:FT_POINTER
 gowaku.webview.v1.NavigatedEvent.url type:FT_POINTER
 gowaku.webview.v1.LoadErrorEvent.error_text type:FT_POINTER
 gowaku.webview.v1.LoadErrorEvent.failed_url type:FT_POINTER
 gowaku.webview.v1.FatalEvent.message type:FT_POINTER
+gowaku.webview.v1.ResourceRequest.method type:FT_POINTER
+gowaku.webview.v1.ResourceRequest.url type:FT_POINTER

@@ -45,7 +45,11 @@ func waitUntil(t *testing.T, desc string, timeout time.Duration, cond func() boo
 
 func TestPhase3InputAndLifecycle(t *testing.T) {
 	helper := resolveTestHelper(t)
-	ctrl := webview.NewController(webview.WithHelperPath(helper), webview.WithTransport(webview.TransportSHMDirty))
+	ctrl := webview.NewController(
+		webview.WithHelperPath(helper),
+		webview.WithTransport(webview.TransportSHMDirty),
+		webview.WithPolicy(webview.InteractiveArtifactPolicy()),
+	)
 	defer ctrl.Close()
 
 	var cursorsMu sync.Mutex
@@ -172,7 +176,11 @@ requestAnimationFrame(loop);
 
 func TestPhase3CrashRecoveryAndCycles(t *testing.T) {
 	helper := resolveTestHelper(t)
-	ctrl := webview.NewController(webview.WithHelperPath(helper), webview.WithTransport(webview.TransportSHMDirty))
+	ctrl := webview.NewController(
+		webview.WithHelperPath(helper),
+		webview.WithTransport(webview.TransportSHMDirty),
+		webview.WithPolicy(webview.InteractiveArtifactPolicy()),
+	)
 	defer ctrl.Close()
 
 	crashedCh := make(chan error, 1)
@@ -314,6 +322,7 @@ requestAnimationFrame(f);
 				webview.WithHelperPath(helper),
 				webview.WithTransport(mc.mode),
 				webview.WithScale(sc.scale),
+				webview.WithPolicy(webview.InteractiveArtifactPolicy()),
 			)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			if err := ctrl.Start(ctx, sc.w, sc.h, sc.scale); err != nil {

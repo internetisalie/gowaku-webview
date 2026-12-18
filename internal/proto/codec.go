@@ -42,6 +42,27 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if msg.Init.SHMSize != 0 {
 			sub.AppendUint32(9, msg.Init.SHMSize)
 		}
+		if msg.Init.AppOrigin != "" {
+			sub.AppendString(10, msg.Init.AppOrigin)
+		}
+		if msg.Init.AllowScripts {
+			sub.AppendBool(11, true)
+		}
+		if msg.Init.AllowExternalNet {
+			sub.AppendBool(12, true)
+		}
+		if msg.Init.AllowLocalFiles {
+			sub.AppendBool(13, true)
+		}
+		if msg.Init.AllowPopups {
+			sub.AppendBool(14, true)
+		}
+		if msg.Init.AllowDownloads {
+			sub.AppendBool(15, true)
+		}
+		if msg.Init.AllowedOrigins != "" {
+			sub.AppendString(16, msg.Init.AllowedOrigins)
+		}
 	case msg.LoadURL != nil:
 		sub := mm.AppendMessage(2)
 		if msg.LoadURL.NavGen != 0 {
@@ -158,6 +179,20 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if msg.IME.Text != "" {
 			sub.AppendString(2, msg.IME.Text)
 		}
+	case msg.ResourceResponse != nil:
+		sub := mm.AppendMessage(15)
+		if msg.ResourceResponse.RequestID != 0 {
+			sub.AppendUint64(1, msg.ResourceResponse.RequestID)
+		}
+		if msg.ResourceResponse.StatusCode != 0 {
+			sub.AppendInt32(2, msg.ResourceResponse.StatusCode)
+		}
+		if msg.ResourceResponse.MIMEType != "" {
+			sub.AppendString(3, msg.ResourceResponse.MIMEType)
+		}
+		if len(msg.ResourceResponse.Body) > 0 {
+			sub.AppendBytes(4, msg.ResourceResponse.Body)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -230,6 +265,22 @@ func MarshalHelper(dst []byte, msg *HelperMessage) []byte {
 		if msg.Cursor.Cursor != 0 {
 			sub.AppendUint32(1, uint32(msg.Cursor.Cursor))
 		}
+	case msg.ResourceRequest != nil:
+		sub := mm.AppendMessage(10)
+		if msg.ResourceRequest.RequestID != 0 {
+			sub.AppendUint64(1, msg.ResourceRequest.RequestID)
+		}
+		if msg.ResourceRequest.Method != "" {
+			sub.AppendString(2, msg.ResourceRequest.Method)
+		}
+		if msg.ResourceRequest.URL != "" {
+			sub.AppendString(3, msg.ResourceRequest.URL)
+		}
+	case msg.ResourceCancel != nil:
+		sub := mm.AppendMessage(11)
+		if msg.ResourceCancel.RequestID != 0 {
+			sub.AppendUint64(1, msg.ResourceCancel.RequestID)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -295,6 +346,18 @@ func UnmarshalHelper(src []byte, out *HelperMessage) error {
 				return err
 			}
 			out.Cursor = c
+		case 10:
+			rr := &ResourceRequest{}
+			if err := unmarshalResourceRequest(data, rr); err != nil {
+				return err
+			}
+			out.ResourceRequest = rr
+		case 11:
+			rc := &ResourceCancel{}
+			if err := unmarshalResourceCancel(data, rc); err != nil {
+				return err
+			}
+			out.ResourceCancel = rc
 		}
 	}
 	return nil
@@ -395,6 +458,12 @@ func UnmarshalHost(src []byte, out *HostMessage) error {
 				return err
 			}
 			out.IME = v
+		case 15:
+			v := &ResourceResponse{}
+			if err := unmarshalResourceResponse(data, v); err != nil {
+				return err
+			}
+			out.ResourceResponse = v
 		}
 	}
 	return nil
@@ -583,6 +652,34 @@ func unmarshalInit(src []byte, out *Init) error {
 		case 9:
 			if v, ok := fc.Uint32(); ok {
 				out.SHMSize = v
+			}
+		case 10:
+			if v, ok := fc.String(); ok {
+				out.AppOrigin = string([]byte(v))
+			}
+		case 11:
+			if v, ok := fc.Bool(); ok {
+				out.AllowScripts = v
+			}
+		case 12:
+			if v, ok := fc.Bool(); ok {
+				out.AllowExternalNet = v
+			}
+		case 13:
+			if v, ok := fc.Bool(); ok {
+				out.AllowLocalFiles = v
+			}
+		case 14:
+			if v, ok := fc.Bool(); ok {
+				out.AllowPopups = v
+			}
+		case 15:
+			if v, ok := fc.Bool(); ok {
+				out.AllowDownloads = v
+			}
+		case 16:
+			if v, ok := fc.String(); ok {
+				out.AllowedOrigins = string([]byte(v))
 			}
 		}
 	}
@@ -883,6 +980,79 @@ func unmarshalCursor(src []byte, out *CursorEvent) error {
 		if fc.FieldNum == 1 {
 			if v, ok := fc.Uint32(); ok {
 				out.Cursor = CursorType(v)
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalResourceRequest(src []byte, out *ResourceRequest) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		switch fc.FieldNum {
+		case 1:
+			if v, ok := fc.Uint64(); ok {
+				out.RequestID = v
+			}
+		case 2:
+			if v, ok := fc.String(); ok {
+				out.Method = string([]byte(v))
+			}
+		case 3:
+			if v, ok := fc.String(); ok {
+				out.URL = string([]byte(v))
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalResourceCancel(src []byte, out *ResourceCancel) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		if fc.FieldNum == 1 {
+			if v, ok := fc.Uint64(); ok {
+				out.RequestID = v
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalResourceResponse(src []byte, out *ResourceResponse) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		switch fc.FieldNum {
+		case 1:
+			if v, ok := fc.Uint64(); ok {
+				out.RequestID = v
+			}
+		case 2:
+			if v, ok := fc.Int32(); ok {
+				out.StatusCode = v
+			}
+		case 3:
+			if v, ok := fc.String(); ok {
+				out.MIMEType = string([]byte(v))
+			}
+		case 4:
+			if v, ok := fc.Bytes(); ok {
+				out.Body = append([]byte(nil), v...)
 			}
 		}
 	}

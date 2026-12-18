@@ -69,6 +69,13 @@ message Init {
   uint32 transport_mode = 7;
   string shm_name = 8;
   uint32 shm_size = 9;
+  string app_origin = 10;
+  bool allow_scripts = 11;
+  bool allow_external_net = 12;
+  bool allow_local_files = 13;
+  bool allow_popups = 14;
+  bool allow_downloads = 15;
+  string allowed_origins = 16;
 }
 
 message LoadURL {
@@ -139,6 +146,13 @@ message IMEEvent {
   string text = 2;
 }
 
+message ResourceResponse {
+  uint64 request_id = 1;
+  int32 status_code = 2;
+  string mime_type = 3;
+  bytes body = 4;
+}
+
 message HostMessage {
   oneof payload {
     Init init = 1;
@@ -155,6 +169,7 @@ message HostMessage {
     SetHidden set_hidden = 12;
     ClipboardEvent clipboard = 13;
     IMEEvent ime = 14;
+    ResourceResponse resource_response = 15;
   }
 }
 
@@ -198,6 +213,16 @@ message CursorEvent {
   CursorType cursor = 1;
 }
 
+message ResourceRequest {
+  uint64 request_id = 1;
+  string method = 2;
+  string url = 3;
+}
+
+message ResourceCancel {
+  uint64 request_id = 1;
+}
+
 message HelperMessage {
   oneof payload {
     Hello hello = 1;
@@ -209,5 +234,7 @@ message HelperMessage {
     ClosedEvent closed = 7;
     FatalEvent fatal = 8;
     CursorEvent cursor = 9;
+    ResourceRequest resource_request = 10;
+    ResourceCancel resource_cancel = 11;
   }
 }

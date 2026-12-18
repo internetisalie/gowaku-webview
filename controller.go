@@ -4,6 +4,8 @@ import (
 	"context"
 	"image"
 	"io"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/internetisalie/gowaku-webview/internal/ipc"
@@ -89,6 +91,8 @@ type controllerConfig struct {
 	cacheDir   string
 	scale      float32
 	transport  TransportMode
+	policy     Policy
+	resources  ResourceProvider
 	stderr     io.Writer
 }
 
@@ -112,6 +116,16 @@ func WithTransport(mode TransportMode) Option {
 	return func(c *controllerConfig) { c.transport = mode }
 }
 
+// WithPolicy sets the browser execution and network isolation policy.
+func WithPolicy(p Policy) Option {
+	return func(c *controllerConfig) { c.policy = p }
+}
+
+// WithResources attaches a scoped Go ResourceProvider served on an isolated ephemeral origin.
+func WithResources(p ResourceProvider) Option {
+	return func(c *controllerConfig) { c.resources = p }
+}
+
 // WithStderr redirects helper stderr diagnostics.
 func WithStderr(w io.Writer) Option {
 	return func(c *controllerConfig) { c.stderr = w }
@@ -119,7 +133,8 @@ func WithStderr(w io.Writer) Option {
 
 // Controller manages one independent WebView browser session.
 type Controller struct {
-	cfg controllerConfig
+	cfg    controllerConfig
+	origin string
 
 	mu          sync.Mutex
 	session     *ipc.Session
@@ -151,10 +166,27 @@ func NewController(opts ...Option) *Controller {
 			opt(&cfg)
 		}
 	}
-	return &Controller{
-		cfg:   cfg,
-		scale: cfg.scale,
+	var origin string
+	if cfg.resources != nil {
+		origin = newEphemeralOrigin()
 	}
+	return &Controller{
+		cfg:    cfg,
+		origin: origin,
+		scale:  cfg.scale,
+	}
+}
+
+// Origin returns the isolated ephemeral origin assigned to this controller's ResourceProvider,
+// or empty string if no ResourceProvider was configured.
+func (c *Controller) Origin() string { return c.origin }
+
+// LoadResource loads a relative path from this controller's ResourceProvider on its ephemeral origin.
+func (c *Controller) LoadResource(relPath string) error {
+	if c.origin == "" {
+		return c.LoadURL(relPath)
+	}
+	return c.LoadURL(c.origin + "/" + strings.TrimPrefix(relPath, "/"))
 }
 
 // Start launches the underlying helper session if not already started.
@@ -185,16 +217,24 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 	c.scale = scale
 	c.crashed = false
 	cfg := ipc.Config{
-		HelperPath:    c.cfg.helperPath,
-		Width:         c.width,
-		Height:        c.height,
-		Scale:         c.scale,
-		CacheDir:      c.cfg.cacheDir,
-		TransportMode: c.cfg.transport,
-		Stderr:        c.cfg.stderr,
-		OnFrame:       c.handleFrame,
-		OnEvent:       c.handleEvent,
-		OnCrash:       c.handleCrash,
+		HelperPath:       c.cfg.helperPath,
+		Width:            c.width,
+		Height:           c.height,
+		Scale:            c.scale,
+		CacheDir:         c.cfg.cacheDir,
+		TransportMode:    c.cfg.transport,
+		AppOrigin:        c.origin,
+		AllowScripts:     c.cfg.policy.AllowScripts,
+		AllowExternalNet: c.cfg.policy.AllowExternalNet,
+		AllowLocalFiles:  c.cfg.policy.AllowLocalFiles,
+		AllowPopups:      c.cfg.policy.AllowPopups,
+		AllowDownloads:   c.cfg.policy.AllowDownloads,
+		AllowedOrigins:   strings.Join(c.cfg.policy.AllowedOrigins, "\n"),
+		Stderr:           c.cfg.stderr,
+		OnFrame:          c.handleFrame,
+		OnEvent:          c.handleEvent,
+		OnCrash:          c.handleCrash,
+		OnResource:       c.handleResource,
 	}
 	c.mu.Unlock()
 
@@ -246,6 +286,28 @@ func (c *Controller) Recover(ctx context.Context) error {
 		_ = old.Close()
 	}
 	return c.Start(ctx, w, h, sc)
+}
+
+func (c *Controller) handleResource(ctx context.Context, method, rawURL string) (int, string, []byte, error) {
+	if c.cfg.resources == nil || c.origin == "" {
+		return 404, "text/plain", []byte("not found"), nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 400, "text/plain", []byte("bad request"), nil
+	}
+	reqOrigin := u.Scheme + "://" + u.Host
+	if reqOrigin != c.origin {
+		return 403, "text/plain", []byte("forbidden origin"), nil
+	}
+	res, err := c.cfg.resources.Fetch(ctx, u.Path)
+	if err != nil {
+		return 500, "text/plain", nil, err
+	}
+	if res == nil {
+		return 404, "text/plain", []byte("not found"), nil
+	}
+	return res.StatusCode, res.MIMEType, res.Body, nil
 }
 
 func (c *Controller) handleFrame(img *image.RGBA, w, h int, scale float32) {

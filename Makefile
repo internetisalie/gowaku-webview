@@ -108,7 +108,7 @@ helper: cef generate
 	  base="$${f##*/}"; \
 	  [ -e "$(OUT_DIR)/$$base" ] || ln -s "$$f" "$(OUT_DIR)/$$base"; \
 	done
-	$(CC) -O2 -Wall -Wextra -D_GNU_SOURCE -DPB_ENABLE_MALLOC \
+	$(CC) -O2 -Wall -Wextra -pthread -D_GNU_SOURCE -DPB_ENABLE_MALLOC \
 	  -I"$(CEF_DIR)" -I"$(NANOPB_DIR)" -I"$(GEN_DIR)" \
 	  helper/cef/main.c "$(GEN_DIR)/webview.pb.c" \
 	  "$(NANOPB_DIR)/pb_common.c" "$(NANOPB_DIR)/pb_encode.c" "$(NANOPB_DIR)/pb_decode.c" \

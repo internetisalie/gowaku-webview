@@ -101,15 +101,22 @@ const (
 )
 
 type Init struct {
-	ProtocolVersion uint32
-	SizeGen         uint32
-	Width           uint32
-	Height          uint32
-	Scale           float32
-	CacheDir        string
-	TransportMode   TransportMode
-	SHMName         string
-	SHMSize         uint32
+	ProtocolVersion  uint32
+	SizeGen          uint32
+	Width            uint32
+	Height           uint32
+	Scale            float32
+	CacheDir         string
+	TransportMode    TransportMode
+	SHMName          string
+	SHMSize          uint32
+	AppOrigin        string
+	AllowScripts     bool
+	AllowExternalNet bool
+	AllowLocalFiles  bool
+	AllowPopups      bool
+	AllowDownloads   bool
+	AllowedOrigins   string
 }
 
 type LoadURL struct {
@@ -180,22 +187,30 @@ type IMEEvent struct {
 	Text string
 }
 
+type ResourceResponse struct {
+	RequestID  uint64
+	StatusCode int32
+	MIMEType   string
+	Body       []byte
+}
+
 // HostMessage is a oneof envelope sent from the Go host to the native helper.
 type HostMessage struct {
-	Init      *Init
-	LoadURL   *LoadURL
-	LoadHTML  *LoadHTML
-	Navigate  *Navigate
-	Resize    *Resize
-	Mouse     *MouseEvent
-	Wheel     *WheelEvent
-	Text      *TextEvent
-	Key       *KeyEvent
-	Focus     *FocusEvent
-	Close     *Close
-	SetHidden *SetHidden
-	Clipboard *ClipboardEvent
-	IME       *IMEEvent
+	Init             *Init
+	LoadURL          *LoadURL
+	LoadHTML         *LoadHTML
+	Navigate         *Navigate
+	Resize           *Resize
+	Mouse            *MouseEvent
+	Wheel            *WheelEvent
+	Text             *TextEvent
+	Key              *KeyEvent
+	Focus            *FocusEvent
+	Close            *Close
+	SetHidden        *SetHidden
+	Clipboard        *ClipboardEvent
+	IME              *IMEEvent
+	ResourceResponse *ResourceResponse
 }
 
 type Hello struct {
@@ -238,15 +253,27 @@ type CursorEvent struct {
 	Cursor CursorType
 }
 
+type ResourceRequest struct {
+	RequestID uint64
+	Method    string
+	URL       string
+}
+
+type ResourceCancel struct {
+	RequestID uint64
+}
+
 // HelperMessage is a oneof envelope sent from the native helper to the Go host.
 type HelperMessage struct {
-	Hello     *Hello
-	Ready     *Ready
-	Title     *TitleEvent
-	Loading   *LoadingEvent
-	Navigated *NavigatedEvent
-	LoadError *LoadErrorEvent
-	Closed    *ClosedEvent
-	Fatal     *FatalEvent
-	Cursor    *CursorEvent
+	Hello           *Hello
+	Ready           *Ready
+	Title           *TitleEvent
+	Loading         *LoadingEvent
+	Navigated       *NavigatedEvent
+	LoadError       *LoadErrorEvent
+	Closed          *ClosedEvent
+	Fatal           *FatalEvent
+	Cursor          *CursorEvent
+	ResourceRequest *ResourceRequest
+	ResourceCancel  *ResourceCancel
 }

@@ -82,6 +82,7 @@ func (s *appState) InitState() {
 	w := s.Widget().(app)
 	opts := []webview.Option{
 		webview.WithTransport(webview.TransportSHMDirty),
+		webview.WithPolicy(webview.LivePreviewPolicy(w.baseURL)),
 	}
 	if w.helperPath != "" {
 		opts = append(opts, webview.WithHelperPath(w.helperPath))

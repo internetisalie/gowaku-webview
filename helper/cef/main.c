@@ -8,10 +8,16 @@
 #include "include/capi/cef_client_capi.h"
 #include "include/capi/cef_command_line_capi.h"
 #include "include/capi/cef_display_handler_capi.h"
+#include "include/capi/cef_download_handler_capi.h"
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
 #include "include/capi/cef_load_handler_capi.h"
 #include "include/capi/cef_render_handler_capi.h"
+#include "include/capi/cef_request_capi.h"
+#include "include/capi/cef_request_handler_capi.h"
+#include "include/capi/cef_resource_handler_capi.h"
+#include "include/capi/cef_resource_request_handler_capi.h"
+#include "include/capi/cef_response_capi.h"
 
 #include "pb_decode.h"
 #include "pb_encode.h"
@@ -20,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,10 +76,53 @@ typedef struct {
     session_t *sess;
 } life_wrap_t;
 
+typedef struct {
+    cef_request_handler_t base;
+    session_t *sess;
+} request_wrap_t;
+
+typedef struct {
+    cef_resource_request_handler_t base;
+    session_t *sess;
+} res_req_wrap_t;
+
+typedef struct {
+    cef_download_handler_t base;
+    session_t *sess;
+} download_wrap_t;
+
+typedef struct res_handler_s {
+    cef_resource_handler_t base;
+    volatile int refcount;
+    session_t *sess;
+    uint64_t request_id;
+    cef_callback_t *open_cb;
+    int status_code;
+    char *mime_type;
+    uint8_t *body;
+    size_t body_len;
+    size_t read_off;
+    int ready;
+    int canceled;
+    struct res_handler_s *next;
+} res_handler_t;
+
 struct session_s {
     int ctrl_in_fd;
     int ctrl_out_fd;
     int frame_out_fd;
+    pthread_mutex_t ctrl_out_mu;
+    pthread_mutex_t res_mu;
+    uint64_t next_req_id;
+    res_handler_t *res_head;
+
+    char *app_origin;
+    char *allowed_origins;
+    int allow_scripts;
+    int allow_external_net;
+    int allow_local_files;
+    int allow_popups;
+    int allow_downloads;
 
     uint32_t size_gen;
     uint32_t nav_gen;
@@ -95,6 +145,9 @@ struct session_s {
     display_wrap_t display;
     load_wrap_t load;
     life_wrap_t life;
+    request_wrap_t req_handler;
+    res_req_wrap_t res_req_handler;
+    download_wrap_t dl_handler;
 
     cef_browser_t *browser;
     cef_browser_host_t *host;
@@ -152,7 +205,9 @@ static int send_helper_msg(session_t *s, const gowaku_webview_v1_HelperMessage *
         free(buf);
         return -1;
     }
+    pthread_mutex_lock(&s->ctrl_out_mu);
     int rc = write_all(s->ctrl_out_fd, buf, 4 + stream.bytes_written);
+    pthread_mutex_unlock(&s->ctrl_out_mu);
     free(buf);
     return rc;
 }
@@ -267,6 +322,361 @@ static cef_load_handler_t *CEF_CALLBACK client_get_load(cef_client_t *self) {
 static cef_life_span_handler_t *CEF_CALLBACK client_get_life(cef_client_t *self) {
     client_wrap_t *w = (client_wrap_t *)self;
     return &w->sess->life.base;
+}
+static cef_request_handler_t *CEF_CALLBACK client_get_request(cef_client_t *self) {
+    client_wrap_t *w = (client_wrap_t *)self;
+    return &w->sess->req_handler.base;
+}
+static cef_download_handler_t *CEF_CALLBACK client_get_download(cef_client_t *self) {
+    client_wrap_t *w = (client_wrap_t *)self;
+    return &w->sess->dl_handler.base;
+}
+
+/* Policy URL matching helpers */
+static int url_matches_origin_n(const char *url, const char *origin, size_t olen) {
+    if (!url || !origin || olen == 0) return 0;
+    if (strncmp(url, origin, olen) != 0) return 0;
+    char next = url[olen];
+    return next == '\0' || next == '/' || next == '?' || next == '#';
+}
+
+static int url_is_app_origin(const session_t *s, const char *url) {
+    if (!s->app_origin || s->app_origin[0] == '\0') return 0;
+    return url_matches_origin_n(url, s->app_origin, strlen(s->app_origin));
+}
+
+static int url_allowed(const session_t *s, const char *url) {
+    if (!url || url[0] == '\0') return 0;
+    if (strcmp(url, "about:blank") == 0) return 1;
+    if (strncmp(url, "data:", 5) == 0) return 1;
+    if (url_is_app_origin(s, url)) return 1;
+    if (strncmp(url, "file://", 7) == 0) return s->allow_local_files ? 1 : 0;
+    if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0 ||
+        strncmp(url, "ws://", 5) == 0 || strncmp(url, "wss://", 6) == 0) {
+        if (s->allow_external_net) return 1;
+        if (s->allowed_origins) {
+            const char *p = s->allowed_origins;
+            while (*p) {
+                const char *nl = strchr(p, '\n');
+                size_t len = nl ? (size_t)(nl - p) : strlen(p);
+                while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '/')) len--;
+                if (len > 0 && url_matches_origin_n(url, p, len)) return 1;
+                if (!nl) break;
+                p = nl + 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* Refcounted async cef_resource_handler_t for scoped app-origin requests */
+static void CEF_CALLBACK res_add_ref(cef_base_ref_counted_t *b) {
+    res_handler_t *rh = (res_handler_t *)b;
+    __atomic_add_fetch(&rh->refcount, 1, __ATOMIC_RELAXED);
+}
+static int CEF_CALLBACK res_release(cef_base_ref_counted_t *b) {
+    res_handler_t *rh = (res_handler_t *)b;
+    if (__atomic_sub_fetch(&rh->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (rh->open_cb) rh->open_cb->base.release(&rh->open_cb->base);
+        free(rh->mime_type);
+        free(rh->body);
+        free(rh);
+        return 1;
+    }
+    return 0;
+}
+static int CEF_CALLBACK res_has_one(cef_base_ref_counted_t *b) {
+    res_handler_t *rh = (res_handler_t *)b;
+    return __atomic_load_n(&rh->refcount, __ATOMIC_ACQUIRE) == 1;
+}
+static int CEF_CALLBACK res_has_at_least_one(cef_base_ref_counted_t *b) {
+    res_handler_t *rh = (res_handler_t *)b;
+    return __atomic_load_n(&rh->refcount, __ATOMIC_ACQUIRE) >= 1;
+}
+
+static void res_unlink(session_t *s, res_handler_t *target) {
+    res_handler_t **pp = &s->res_head;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->next;
+            target->next = NULL;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static int CEF_CALLBACK res_open(
+    cef_resource_handler_t *self,
+    cef_request_t *request,
+    int *handle_request,
+    cef_callback_t *callback
+) {
+    res_handler_t *rh = (res_handler_t *)self;
+    session_t *s = rh->sess;
+    cef_string_userfree_t u = request->get_url(request);
+    cef_string_userfree_t m = request->get_method(request);
+    char *url_u8 = utf8_from_cef_str(u);
+    char *method_u8 = utf8_from_cef_str(m);
+    if (u) cef_string_userfree_free(u);
+    if (m) cef_string_userfree_free(m);
+
+    if (!url_u8 || !url_is_app_origin(s, url_u8)) {
+        free(url_u8);
+        free(method_u8);
+        *handle_request = 1;
+        return 0;
+    }
+
+    pthread_mutex_lock(&s->res_mu);
+    rh->request_id = ++s->next_req_id;
+    callback->base.add_ref(&callback->base);
+    rh->open_cb = callback;
+    res_add_ref(&rh->base.base); /* list owns a ref */
+    rh->next = s->res_head;
+    s->res_head = rh;
+    pthread_mutex_unlock(&s->res_mu);
+
+    gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+    msg.which_payload = gowaku_webview_v1_HelperMessage_resource_request_tag;
+    msg.payload.resource_request.request_id = rh->request_id;
+    msg.payload.resource_request.method = method_u8 ? method_u8 : (char *)"GET";
+    msg.payload.resource_request.url = url_u8;
+    (void)send_helper_msg(s, &msg);
+
+    free(url_u8);
+    free(method_u8);
+    *handle_request = 0; /* asynchronous: will call callback->cont when ResourceResponse arrives */
+    return 1;
+}
+
+static void CEF_CALLBACK res_get_headers(
+    cef_resource_handler_t *self,
+    cef_response_t *response,
+    int64_t *response_length,
+    cef_string_t *redirect_url
+) {
+    (void)redirect_url;
+    res_handler_t *rh = (res_handler_t *)self;
+    pthread_mutex_lock(&rh->sess->res_mu);
+    int status = rh->status_code > 0 ? rh->status_code : 404;
+    const char *mime = rh->mime_type ? rh->mime_type : "application/octet-stream";
+    size_t blen = rh->body_len;
+    pthread_mutex_unlock(&rh->sess->res_mu);
+
+    response->set_status(response, status);
+    cef_string_t mt = {0};
+    cef_str_from_utf8(mime, &mt);
+    response->set_mime_type(response, &mt);
+    cef_string_clear(&mt);
+    *response_length = (int64_t)blen;
+}
+
+static int CEF_CALLBACK res_read(
+    cef_resource_handler_t *self,
+    void *data_out,
+    int bytes_to_read,
+    int *bytes_read,
+    cef_resource_read_callback_t *callback
+) {
+    (void)callback;
+    res_handler_t *rh = (res_handler_t *)self;
+    if (rh->read_off >= rh->body_len) {
+        *bytes_read = 0;
+        return 0;
+    }
+    size_t rem = rh->body_len - rh->read_off;
+    size_t n = rem < (size_t)bytes_to_read ? rem : (size_t)bytes_to_read;
+    memcpy(data_out, rh->body + rh->read_off, n);
+    rh->read_off += n;
+    *bytes_read = (int)n;
+    return 1;
+}
+
+static void CEF_CALLBACK res_cancel(cef_resource_handler_t *self) {
+    res_handler_t *rh = (res_handler_t *)self;
+    session_t *s = rh->sess;
+    uint64_t req_id = 0;
+    int release_list_ref = 0;
+
+    pthread_mutex_lock(&s->res_mu);
+    rh->canceled = 1;
+    req_id = rh->request_id;
+    if (rh->open_cb) {
+        rh->open_cb->base.release(&rh->open_cb->base);
+        rh->open_cb = NULL;
+    }
+    res_handler_t *cur = s->res_head;
+    while (cur) {
+        if (cur == rh) {
+            res_unlink(s, rh);
+            release_list_ref = 1;
+            break;
+        }
+        cur = cur->next;
+    }
+    pthread_mutex_unlock(&s->res_mu);
+
+    if (req_id > 0) {
+        gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+        msg.which_payload = gowaku_webview_v1_HelperMessage_resource_cancel_tag;
+        msg.payload.resource_cancel.request_id = req_id;
+        (void)send_helper_msg(s, &msg);
+    }
+    if (release_list_ref) {
+        res_release(&rh->base.base);
+    }
+}
+
+static res_handler_t *create_res_handler(session_t *s) {
+    res_handler_t *rh = (res_handler_t *)calloc(1, sizeof(res_handler_t));
+    if (!rh) return NULL;
+    rh->refcount = 1;
+    rh->sess = s;
+    rh->base.base.size = sizeof(rh->base);
+    rh->base.base.add_ref = res_add_ref;
+    rh->base.base.release = res_release;
+    rh->base.base.has_one_ref = res_has_one;
+    rh->base.base.has_at_least_one_ref = res_has_at_least_one;
+    rh->base.open = res_open;
+    rh->base.get_response_headers = res_get_headers;
+    rh->base.read = res_read;
+    rh->base.cancel = res_cancel;
+    return rh;
+}
+
+/* cef_resource_request_handler_t callbacks */
+static cef_return_value_t CEF_CALLBACK rrh_on_before_resource_load(
+    cef_resource_request_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    cef_request_t *request,
+    cef_callback_t *callback
+) {
+    (void)b; (void)frame; (void)callback;
+    res_req_wrap_t *w = (res_req_wrap_t *)self;
+    cef_string_userfree_t u = request->get_url(request);
+    char *url_u8 = utf8_from_cef_str(u);
+    if (u) cef_string_userfree_free(u);
+    int ok = url_allowed(w->sess, url_u8);
+    free(url_u8);
+    return ok ? RV_CONTINUE : RV_CANCEL;
+}
+
+static cef_resource_handler_t *CEF_CALLBACK rrh_get_resource_handler(
+    cef_resource_request_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    cef_request_t *request
+) {
+    (void)b; (void)frame;
+    res_req_wrap_t *w = (res_req_wrap_t *)self;
+    cef_string_userfree_t u = request->get_url(request);
+    char *url_u8 = utf8_from_cef_str(u);
+    if (u) cef_string_userfree_free(u);
+    int match = url_is_app_origin(w->sess, url_u8);
+    free(url_u8);
+    if (!match) return NULL;
+    res_handler_t *rh = create_res_handler(w->sess);
+    return rh ? &rh->base : NULL;
+}
+
+static void CEF_CALLBACK rrh_on_resource_redirect(
+    cef_resource_request_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    cef_request_t *request,
+    cef_response_t *response,
+    cef_string_t *new_url
+) {
+    (void)b; (void)frame; (void)request; (void)response;
+    res_req_wrap_t *w = (res_req_wrap_t *)self;
+    char *url_u8 = utf8_from_cef_str(new_url);
+    int ok = url_allowed(w->sess, url_u8);
+    free(url_u8);
+    if (!ok) {
+        cef_string_clear(new_url);
+        cef_str_from_utf8("about:blank", new_url);
+    }
+}
+
+/* cef_request_handler_t callbacks */
+static int CEF_CALLBACK req_on_before_browse(
+    cef_request_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    cef_request_t *request,
+    int user_gesture,
+    int is_redirect
+) {
+    (void)b; (void)frame; (void)user_gesture; (void)is_redirect;
+    request_wrap_t *w = (request_wrap_t *)self;
+    cef_string_userfree_t u = request->get_url(request);
+    char *url_u8 = utf8_from_cef_str(u);
+    if (u) cef_string_userfree_free(u);
+    int ok = url_allowed(w->sess, url_u8);
+    free(url_u8);
+    return ok ? 0 : 1; /* 1 cancels navigation */
+}
+
+static cef_resource_request_handler_t *CEF_CALLBACK req_get_res_req_handler(
+    cef_request_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    cef_request_t *request,
+    int is_navigation,
+    int is_download,
+    const cef_string_t *request_initiator,
+    int *disable_default_handling
+) {
+    (void)b; (void)frame; (void)request; (void)is_navigation; (void)is_download; (void)request_initiator; (void)disable_default_handling;
+    request_wrap_t *w = (request_wrap_t *)self;
+    return &w->sess->res_req_handler.base;
+}
+
+/* cef_download_handler_t callback */
+static int CEF_CALLBACK dl_on_before_download(
+    cef_download_handler_t *self,
+    cef_browser_t *b,
+    cef_download_item_t *item,
+    const cef_string_t *suggested_name,
+    cef_before_download_callback_t *callback
+) {
+    (void)b; (void)item; (void)suggested_name; (void)callback;
+    download_wrap_t *w = (download_wrap_t *)self;
+    if (!w->sess->allow_downloads) {
+        return 0; /* do not call callback->cont -> download canceled */
+    }
+    return 0;
+}
+
+/* cef_life_span_handler_t popup gate */
+static int CEF_CALLBACK life_on_before_popup(
+    cef_life_span_handler_t *self,
+    cef_browser_t *b,
+    cef_frame_t *frame,
+    int popup_id,
+    const cef_string_t *target_url,
+    const cef_string_t *target_frame_name,
+    cef_window_open_disposition_t target_disposition,
+    int user_gesture,
+    const cef_popup_features_t *popup_features,
+    cef_window_info_t *window_info,
+    cef_client_t **client,
+    cef_browser_settings_t *settings,
+    cef_dictionary_value_t **extra_info,
+    int *no_javascript_access
+) {
+    (void)b; (void)frame; (void)popup_id; (void)target_frame_name; (void)target_disposition;
+    (void)user_gesture; (void)popup_features; (void)window_info; (void)client;
+    (void)settings; (void)extra_info; (void)no_javascript_access;
+    life_wrap_t *w = (life_wrap_t *)self;
+    if (!w->sess->allow_popups) return 1; /* 1 cancels popup */
+    char *url_u8 = utf8_from_cef_str(target_url);
+    int ok = url_allowed(w->sess, url_u8);
+    free(url_u8);
+    return ok ? 0 : 1;
 }
 
 /* cef_render_handler_t callbacks */
@@ -750,6 +1160,44 @@ static void handle_host_message(session_t *s, const gowaku_webview_v1_HostMessag
         }
         break;
     }
+    case gowaku_webview_v1_HostMessage_resource_response_tag: {
+        const gowaku_webview_v1_ResourceResponse *rr = &msg->payload.resource_response;
+        res_handler_t *found = NULL;
+        cef_callback_t *cb = NULL;
+        pthread_mutex_lock(&s->res_mu);
+        res_handler_t *cur = s->res_head;
+        while (cur) {
+            if (cur->request_id == rr->request_id) {
+                found = cur;
+                res_unlink(s, cur);
+                break;
+            }
+            cur = cur->next;
+        }
+        if (found && !found->canceled) {
+            found->status_code = rr->status_code > 0 ? rr->status_code : 200;
+            found->mime_type = strdup(rr->mime_type ? rr->mime_type : "application/octet-stream");
+            if (rr->body && rr->body->size > 0) {
+                found->body = (uint8_t *)malloc(rr->body->size);
+                if (found->body) {
+                    memcpy(found->body, rr->body->bytes, rr->body->size);
+                    found->body_len = rr->body->size;
+                }
+            }
+            found->ready = 1;
+            cb = found->open_cb;
+            found->open_cb = NULL;
+        }
+        pthread_mutex_unlock(&s->res_mu);
+        if (cb) {
+            cb->cont(cb);
+            cb->base.release(&cb->base);
+        }
+        if (found) {
+            res_release(&found->base.base); /* release list's ref */
+        }
+        break;
+    }
     default:
         break;
     }
@@ -789,6 +1237,8 @@ int main(int argc, char **argv) {
 
     session_t *s = (session_t *)calloc(1, sizeof(session_t));
     if (!s) return 1;
+    pthread_mutex_init(&s->ctrl_out_mu, NULL);
+    pthread_mutex_init(&s->res_mu, NULL);
     s->ctrl_in_fd = 0;
     s->ctrl_out_fd = ctrl_out_fd;
     s->frame_out_fd = frame_out_fd;
@@ -848,6 +1298,17 @@ int main(int argc, char **argv) {
     if (init_msg.payload.init.scale > 0.0f) s->scale = init_msg.payload.init.scale;
     if (init_msg.payload.init.size_gen > 0) s->size_gen = init_msg.payload.init.size_gen;
     s->transport_mode = init_msg.payload.init.transport_mode;
+    s->allow_scripts = init_msg.payload.init.allow_scripts ? 1 : 0;
+    s->allow_external_net = init_msg.payload.init.allow_external_net ? 1 : 0;
+    s->allow_local_files = init_msg.payload.init.allow_local_files ? 1 : 0;
+    s->allow_popups = init_msg.payload.init.allow_popups ? 1 : 0;
+    s->allow_downloads = init_msg.payload.init.allow_downloads ? 1 : 0;
+    if (init_msg.payload.init.app_origin && init_msg.payload.init.app_origin[0] != '\0') {
+        s->app_origin = strdup(init_msg.payload.init.app_origin);
+    }
+    if (init_msg.payload.init.allowed_origins && init_msg.payload.init.allowed_origins[0] != '\0') {
+        s->allowed_origins = strdup(init_msg.payload.init.allowed_origins);
+    }
     if (s->transport_mode == TRANSPORT_SHM_DIRTY &&
         init_msg.payload.init.shm_name && init_msg.payload.init.shm_name[0] != '\0' &&
         init_msg.payload.init.shm_size >= 8192u) {
@@ -907,6 +1368,8 @@ int main(int argc, char **argv) {
     s->client.base.get_display_handler = client_get_display;
     s->client.base.get_load_handler = client_get_load;
     s->client.base.get_life_span_handler = client_get_life;
+    s->client.base.get_request_handler = client_get_request;
+    s->client.base.get_download_handler = client_get_download;
 
     init_base(&s->render.base.base, sizeof(s->render.base));
     s->render.sess = s;
@@ -928,9 +1391,29 @@ int main(int argc, char **argv) {
     init_base(&s->life.base.base, sizeof(s->life.base));
     s->life.sess = s;
     s->life.base.on_before_close = life_on_before_close;
+    s->life.base.on_before_popup = life_on_before_popup;
+
+    init_base(&s->req_handler.base.base, sizeof(s->req_handler.base));
+    s->req_handler.sess = s;
+    s->req_handler.base.on_before_browse = req_on_before_browse;
+    s->req_handler.base.get_resource_request_handler = req_get_res_req_handler;
+
+    init_base(&s->res_req_handler.base.base, sizeof(s->res_req_handler.base));
+    s->res_req_handler.sess = s;
+    s->res_req_handler.base.on_before_resource_load = rrh_on_before_resource_load;
+    s->res_req_handler.base.get_resource_handler = rrh_get_resource_handler;
+    s->res_req_handler.base.on_resource_redirect = rrh_on_resource_redirect;
+
+    init_base(&s->dl_handler.base.base, sizeof(s->dl_handler.base));
+    s->dl_handler.sess = s;
+    s->dl_handler.base.on_before_download = dl_on_before_download;
 
     cef_window_info_t winfo = {.size = sizeof(winfo), .windowless_rendering_enabled = 1};
-    cef_browser_settings_t bsettings = {.size = sizeof(bsettings), .windowless_frame_rate = 60};
+    cef_browser_settings_t bsettings = {
+        .size = sizeof(bsettings),
+        .windowless_frame_rate = 60,
+        .javascript = s->allow_scripts ? STATE_ENABLED : STATE_DISABLED,
+    };
     cef_string_t start_url = {0};
     cef_str_from_utf8("about:blank", &start_url);
     s->browser = cef_browser_host_create_browser_sync(&winfo, &s->client.base, &start_url, &bsettings, NULL, NULL);
@@ -1003,6 +1486,10 @@ int main(int argc, char **argv) {
     if (s->browser) s->browser->base.release(&s->browser->base);
     cef_shutdown();
     if (s->shm_ptr) munmap(s->shm_ptr, s->shm_size);
+    free(s->app_origin);
+    free(s->allowed_origins);
+    pthread_mutex_destroy(&s->res_mu);
+    pthread_mutex_destroy(&s->ctrl_out_mu);
     close(s->ctrl_out_fd);
     close(s->frame_out_fd);
     free(s);

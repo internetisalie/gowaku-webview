@@ -37,19 +37,27 @@ type Stats struct {
 
 // Config configures a single helper session.
 type Config struct {
-	HelperPath    string
-	HelperArgs    []string
-	HelperEnv     []string
-	Width         uint32
-	Height        uint32
-	Scale         float32
-	CacheDir      string
-	TransportMode proto.TransportMode
-	SHMSize       uint32
-	Stderr        io.Writer
-	OnFrame       func(img *image.RGBA, width, height int, scale float32)
-	OnEvent       func(msg proto.HelperMessage)
-	OnCrash       func(err error)
+	HelperPath       string
+	HelperArgs       []string
+	HelperEnv        []string
+	Width            uint32
+	Height           uint32
+	Scale            float32
+	CacheDir         string
+	TransportMode    proto.TransportMode
+	SHMSize          uint32
+	AppOrigin        string
+	AllowScripts     bool
+	AllowExternalNet bool
+	AllowLocalFiles  bool
+	AllowPopups      bool
+	AllowDownloads   bool
+	AllowedOrigins   string
+	Stderr           io.Writer
+	OnFrame          func(img *image.RGBA, width, height int, scale float32)
+	OnEvent          func(msg proto.HelperMessage)
+	OnCrash          func(err error)
+	OnResource       func(ctx context.Context, method, rawURL string) (status int, mimeType string, body []byte, err error)
 }
 
 // Session owns one native helper process, its two IPC pipes, and optional SHM region.
@@ -76,9 +84,15 @@ type Session struct {
 	pendingFrame *proto.Frame
 	frameNotify  chan struct{}
 
-	onFrame func(img *image.RGBA, width, height int, scale float32)
-	onEvent func(msg proto.HelperMessage)
-	onCrash func(err error)
+	onFrame    func(img *image.RGBA, width, height int, scale float32)
+	onEvent    func(msg proto.HelperMessage)
+	onCrash    func(err error)
+	onResource func(ctx context.Context, method, rawURL string) (int, string, []byte, error)
+
+	reqMu     sync.Mutex
+	navCtx    context.Context
+	navCancel context.CancelFunc
+	inFlight  map[uint64]context.CancelFunc
 
 	cefVersion string
 	done       chan struct{}
@@ -215,6 +229,7 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	_ = frameW.Close()
 
+	navCtx, navCancel := context.WithCancel(context.Background())
 	s := &Session{
 		cmd:         cmd,
 		ctrlIn:      ctrlIn,
@@ -226,12 +241,16 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		onFrame:     cfg.OnFrame,
 		onEvent:     cfg.OnEvent,
 		onCrash:     cfg.OnCrash,
+		onResource:  cfg.OnResource,
+		navCtx:      navCtx,
+		navCancel:   navCancel,
+		inFlight:    make(map[uint64]context.CancelFunc),
 		done:        make(chan struct{}),
 	}
 	s.sizeGen.Store(1)
 
 	ctrlReader := bufio.NewReaderSize(ctrlOut, 64*1024)
-	if err := s.handshake(ctx, ctrlReader, width, height, scale, cacheDir, cfg.TransportMode, shmName, shmSize); err != nil {
+	if err := s.handshake(ctx, ctrlReader, width, height, scale, cacheDir, cfg, shmName, shmSize); err != nil {
 		_ = s.killAndWait()
 		return nil, err
 	}
@@ -286,7 +305,7 @@ func (s *Session) handshake(
 	width, height uint32,
 	scale float32,
 	cacheDir string,
-	mode proto.TransportMode,
+	cfg Config,
 	shmName string,
 	shmSize uint32,
 ) error {
@@ -331,15 +350,22 @@ func (s *Session) handshake(
 
 	initMsg := proto.HostMessage{
 		Init: &proto.Init{
-			ProtocolVersion: proto.ProtocolVersion,
-			SizeGen:         1,
-			Width:           width,
-			Height:          height,
-			Scale:           scale,
-			CacheDir:        cacheDir,
-			TransportMode:   mode,
-			SHMName:         shmName,
-			SHMSize:         shmSize,
+			ProtocolVersion:  proto.ProtocolVersion,
+			SizeGen:          1,
+			Width:            width,
+			Height:           height,
+			Scale:            scale,
+			CacheDir:         cacheDir,
+			TransportMode:    cfg.TransportMode,
+			SHMName:          shmName,
+			SHMSize:          shmSize,
+			AppOrigin:        cfg.AppOrigin,
+			AllowScripts:     cfg.AllowScripts,
+			AllowExternalNet: cfg.AllowExternalNet,
+			AllowLocalFiles:  cfg.AllowLocalFiles,
+			AllowPopups:      cfg.AllowPopups,
+			AllowDownloads:   cfg.AllowDownloads,
+			AllowedOrigins:   cfg.AllowedOrigins,
 		},
 	}
 	if err := s.send(&initMsg); err != nil {
@@ -393,12 +419,96 @@ func (s *Session) send(msg *proto.HostMessage) error {
 	return proto.WriteControl(s.ctrlIn, payload)
 }
 
+func (s *Session) resetNavContext() {
+	s.reqMu.Lock()
+	if s.navCancel != nil {
+		s.navCancel()
+	}
+	for id, cancel := range s.inFlight {
+		cancel()
+		delete(s.inFlight, id)
+	}
+	s.navCtx, s.navCancel = context.WithCancel(context.Background())
+	s.reqMu.Unlock()
+}
+
+func (s *Session) handleResourceRequest(req *proto.ResourceRequest) {
+	if s.onResource == nil {
+		_ = s.send(&proto.HostMessage{
+			ResourceResponse: &proto.ResourceResponse{
+				RequestID:  req.RequestID,
+				StatusCode: 404,
+				MIMEType:   "text/plain",
+				Body:       []byte("no resource provider"),
+			},
+		})
+		return
+	}
+	s.reqMu.Lock()
+	parent := s.navCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s.inFlight[req.RequestID] = cancel
+	s.reqMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.reqMu.Lock()
+			delete(s.inFlight, req.RequestID)
+			s.reqMu.Unlock()
+		}()
+		status, mimeType, body, err := s.onResource(ctx, req.Method, req.URL)
+		if err != nil || ctx.Err() != nil {
+			if status == 0 {
+				status = 499
+			}
+			_ = s.send(&proto.HostMessage{
+				ResourceResponse: &proto.ResourceResponse{
+					RequestID:  req.RequestID,
+					StatusCode: int32(status),
+					MIMEType:   "text/plain",
+				},
+			})
+			return
+		}
+		if status == 0 {
+			status = 200
+		}
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		_ = s.send(&proto.HostMessage{
+			ResourceResponse: &proto.ResourceResponse{
+				RequestID:  req.RequestID,
+				StatusCode: int32(status),
+				MIMEType:   mimeType,
+				Body:       body,
+			},
+		})
+	}()
+}
+
+func (s *Session) handleResourceCancel(reqID uint64) {
+	s.reqMu.Lock()
+	cancel, ok := s.inFlight[reqID]
+	delete(s.inFlight, reqID)
+	s.reqMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
 func (s *Session) LoadURL(url string) (uint32, error) {
+	s.resetNavContext()
 	gen := s.navGen.Add(1)
 	return gen, s.send(&proto.HostMessage{LoadURL: &proto.LoadURL{NavGen: gen, URL: url}})
 }
 
 func (s *Session) LoadHTML(html, baseURL string) (uint32, error) {
+	s.resetNavContext()
 	gen := s.navGen.Add(1)
 	return gen, s.send(&proto.HostMessage{LoadHTML: &proto.LoadHTML{NavGen: gen, HTML: html, BaseURL: baseURL}})
 }
@@ -463,6 +573,14 @@ func (s *Session) readControlLoop(r io.Reader) {
 		if s.closed.Load() {
 			return
 		}
+		if msg.ResourceRequest != nil {
+			s.handleResourceRequest(msg.ResourceRequest)
+			continue
+		}
+		if msg.ResourceCancel != nil {
+			s.handleResourceCancel(msg.ResourceCancel.RequestID)
+			continue
+		}
 		if s.onEvent != nil {
 			s.onEvent(msg)
 		}
@@ -525,6 +643,7 @@ func (s *Session) deliverFrameLoop() {
 // Close gracefully shuts down the helper and ensures no subprocesses remain.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
+		s.resetNavContext()
 		s.closing.Store(true)
 		payload := proto.MarshalHost(nil, &proto.HostMessage{Close: &proto.Close{}})
 		s.writeMu.Lock()

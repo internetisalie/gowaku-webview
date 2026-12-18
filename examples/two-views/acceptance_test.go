@@ -37,7 +37,11 @@ func TestHiDPIScalingAndInput(t *testing.T) {
 		t.Fatalf("helper binary missing at %s: %v", helper, err)
 	}
 
-	ctrl := webview.NewController(webview.WithHelperPath(helper), webview.WithScale(2.0))
+	ctrl := webview.NewController(
+		webview.WithHelperPath(helper),
+		webview.WithScale(2.0),
+		webview.WithPolicy(webview.InteractiveArtifactPolicy()),
+	)
 	defer ctrl.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
