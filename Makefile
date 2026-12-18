@@ -135,7 +135,7 @@ package: build
 	if [ "$(UNAME_S)" = "Darwin" ]; then \
 	  cp -R "$(HELPER_APP)" "$$stage/cef-runtime/"; \
 	else \
-	  cp -L "$(OUT_DIR)"/* "$$stage/cef-runtime/"; \
+	  cp -rL "$(OUT_DIR)"/* "$$stage/cef-runtime/"; \
 	fi; \
 	tar -C "$(DIST_DIR)" -czf "$(DIST_DIR)/gowaku-webview-$(PLATFORM).tar.gz" "gowaku-webview-$(PLATFORM)"; \
 	rm -rf "$$stage"; \
