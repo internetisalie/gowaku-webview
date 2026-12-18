@@ -229,7 +229,7 @@ static void init_base(cef_base_ref_counted_t *b, size_t sz) {
     b->has_at_least_one_ref = ref_has_at_least_one;
 }
 
-/* cef_app_t callback: disable hardware GPU/Vulkan process for CPU OSR stability. */
+/* cef_app_t callback: disable Vulkan on Wayland OSR where Ozone/Wayland rejects it. */
 static void CEF_CALLBACK app_on_before_cmd_line(
     cef_app_t *self,
     const cef_string_t *process_type,
@@ -238,17 +238,10 @@ static void CEF_CALLBACK app_on_before_cmd_line(
     (void)self;
     (void)process_type;
     if (!cmd_line) return;
-    const char *switches[] = {
-        "disable-gpu",
-        "disable-gpu-compositing",
-        "disable-vulkan",
-    };
-    for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); i++) {
-        cef_string_t sw = {0};
-        cef_str_from_utf8(switches[i], &sw);
-        cmd_line->append_switch(cmd_line, &sw);
-        cef_string_clear(&sw);
-    }
+    cef_string_t sw = {0};
+    cef_str_from_utf8("disable-vulkan", &sw);
+    cmd_line->append_switch(cmd_line, &sw);
+    cef_string_clear(&sw);
 }
 
 /* cef_client_t callbacks */
