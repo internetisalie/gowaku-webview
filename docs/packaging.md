@@ -58,13 +58,10 @@ GowakuWebViewHelper.app/
       GowakuWebViewHelper (Alerts).app/
 ```
 
-### Signing, notarisation, and sandbox notes
+### Signing and sandbox notes
 
-- **Local development / CI:** `make helper` ad-hoc signs the subprocess bundles and outer `.app` (`codesign --force --deep --sign -`).
-- **Distribution (Developer ID + notarisation):**
-  - Sign inside-out (never rely solely on `--deep` for notarisation): sign `Chromium Embedded Framework.framework`, then each `GowakuWebViewHelper (<Kind>).app` with `--options runtime` and JIT/unsigned-executable-memory entitlements (`com.apple.security.cs.allow-jit`, `com.apple.security.cs.allow-unsigned-executable-memory`, `com.apple.security.cs.disable-library-validation` if needed), then sign `GowakuWebViewHelper.app`.
-  - Submit the outer archive/DMG via `xcrun notarytool submit --wait` and staple with `xcrun stapler staple`.
-- **App Sandbox:** Chromium's multi-process sandbox conflicts with macOS App Sandbox unless CEF is built/entitled with Mach-lookup exceptions; outside the Mac App Store (Developer ID + hardened runtime), `no_sandbox = 1` with hardened runtime + JIT entitlement is the standard CEF configuration.
+- **Ad-hoc signing (default):** Apple Silicon requires every arm64 binary to carry a code signature. `make helper` ad-hoc signs each subprocess `.app` and the outer `GowakuWebViewHelper.app` (`codesign --force --sign -`). Because consumer apps download and install the runtime bundle programmatically (without `com.apple.quarantine`), ad-hoc signing is sufficient — no Apple Developer ID certificate or notarisation is required.
+- **App Sandbox:** Chromium's multi-process sandbox conflicts with macOS App Sandbox unless CEF is entitled with Mach-lookup exceptions; outside the Mac App Store, `no_sandbox = 1` with ad-hoc signing is the standard configuration.
 
 ## Retina / HiDPI scaling
 
