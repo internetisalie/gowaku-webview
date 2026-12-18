@@ -70,8 +70,9 @@ func TestPhase3InputAndLifecycle(t *testing.T) {
 <div id="anim" style="position:fixed;left:10px;top:130px;width:100px;height:40px;background:#222"></div>
 <script>
 const inp = document.getElementById('inp');
-inp.addEventListener('input', () => { document.title = 'VAL:' + inp.value; });
-inp.addEventListener('compositionupdate', (e) => { document.title = 'COMP:' + e.data; });
+let lastComp = '';
+inp.addEventListener('compositionupdate', (e) => { lastComp = e.data; document.title = 'VAL:' + inp.value + '|COMP:' + lastComp; });
+inp.addEventListener('input', () => { document.title = 'VAL:' + inp.value + '|COMP:' + lastComp; });
 let tick = 0;
 function loop() {
   tick++;
@@ -107,23 +108,23 @@ requestAnimationFrame(loop);
 
 	_ = ctrl.SendText("hi日本語🚀")
 	waitUntil(t, "Unicode text entered", 5*time.Second, func() bool {
-		return ctrl.Title() == "VAL:hi日本語🚀"
+		return ctrl.Title() == "VAL:hi日本語🚀|COMP:"
 	})
 	// Backspace removes the emoji (surrogate pair = 1 backspace in Chromium).
 	_ = ctrl.SendKey(proto.KeyDown, 0x08, 0)
 	_ = ctrl.SendKey(proto.KeyUp, 0x08, 0)
 	waitUntil(t, "Backspace deleted emoji", 5*time.Second, func() bool {
-		return ctrl.Title() == "VAL:hi日本語"
+		return ctrl.Title() == "VAL:hi日本語|COMP:"
 	})
 
 	// IME composition then commit.
 	_ = ctrl.IMESetComposition("かな")
 	waitUntil(t, "IME compositionupdate", 5*time.Second, func() bool {
-		return ctrl.Title() == "COMP:かな"
+		return ctrl.Title() == "VAL:hi日本語かな|COMP:かな"
 	})
 	_ = ctrl.IMECommit("仮名")
 	waitUntil(t, "IME commit", 5*time.Second, func() bool {
-		return ctrl.Title() == "VAL:hi日本語仮名"
+		return ctrl.Title() == "VAL:hi日本語仮名|COMP:かな"
 	})
 	t.Logf("Unicode + Backspace + IME verified: title=%q", ctrl.Title())
 
@@ -132,11 +133,11 @@ requestAnimationFrame(loop);
 	time.Sleep(80 * time.Millisecond)
 	_ = ctrl.Cut()
 	waitUntil(t, "Cut cleared input", 5*time.Second, func() bool {
-		return ctrl.Title() == "VAL:"
+		return ctrl.Title() == "VAL:|COMP:かな"
 	})
 	_ = ctrl.Paste()
 	waitUntil(t, "Paste restored input", 5*time.Second, func() bool {
-		return ctrl.Title() == "VAL:hi日本語仮名"
+		return ctrl.Title() == "VAL:hi日本語仮名|COMP:かな"
 	})
 	t.Log("SelectAll + Cut + Paste verified")
 
