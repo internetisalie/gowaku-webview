@@ -153,7 +153,7 @@ func TestPhase5RuntimeDistribution(t *testing.T) {
 	defer ctrl.Close()
 
 	titleCh := make(chan string, 16)
-	ctrl.SetOnEvent(func(ev webview.Event) {
+	ctrl.OnEvent(func(ev webview.Event) {
 		if ev.Kind == webview.EventTitle && ev.Title != "" && ev.Title != "about:blank" {
 			select {
 			case titleCh <- ev.Title:
