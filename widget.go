@@ -300,8 +300,8 @@ func handleFocusKey(ctrl *Controller, e *core.KeyEvent) bool {
 	if e.Key == input.KeyTab {
 		return false
 	}
-	// Handle standard clipboard & selection shortcuts (Ctrl/Cmd + C/X/V/A).
-	if e.Modifiers.Has(input.ModCtrl) || e.Modifiers.Has(input.ModSuper) {
+	// Handle standard clipboard & selection shortcuts (Ctrl on Linux/Win, Command on macOS).
+	if e.Modifiers&input.ModControl != 0 {
 		switch e.Key {
 		case input.KeyC:
 			_ = ctrl.Copy()
@@ -322,17 +322,14 @@ func handleFocusKey(ctrl *Controller, e *core.KeyEvent) bool {
 		return false
 	}
 	var cefMods uint32
-	if e.Modifiers.Has(input.ModShift) {
+	if e.Modifiers&input.ModShift != 0 {
 		cefMods |= 1 << 1
 	}
-	if e.Modifiers.Has(input.ModCtrl) {
+	if e.Modifiers&input.ModControl != 0 {
 		cefMods |= 1 << 2
 	}
-	if e.Modifiers.Has(input.ModAlt) {
+	if e.Modifiers&input.ModAlt != 0 {
 		cefMods |= 1 << 3
-	}
-	if e.Modifiers.Has(input.ModSuper) {
-		cefMods |= 1 << 7
 	}
 	_ = ctrl.SendKey(proto.KeyDown, vk, cefMods)
 	_ = ctrl.SendKey(proto.KeyUp, vk, cefMods)
