@@ -292,10 +292,22 @@ func main() {
 	if helperPath == "" {
 		if env := os.Getenv("GOWAKU_WEBVIEW_HELPER"); env != "" {
 			helperPath = env
-		} else if exe, err := os.Executable(); err == nil {
-			cand := filepath.Join(filepath.Dir(exe), "cef-runtime", "gowaku-webview-helper")
-			if _, statErr := os.Stat(cand); statErr == nil {
-				helperPath = cand
+		} else {
+			var candidates []string
+			if exe, err := os.Executable(); err == nil {
+				candidates = append(candidates, filepath.Join(filepath.Dir(exe), "cef-runtime", "gowaku-webview-helper"))
+			}
+			if wd, err := os.Getwd(); err == nil {
+				candidates = append(candidates,
+					filepath.Join(wd, "bin", "cef-runtime", "gowaku-webview-helper"),
+					filepath.Join(wd, "..", "..", "bin", "cef-runtime", "gowaku-webview-helper"),
+				)
+			}
+			for _, cand := range candidates {
+				if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+					helperPath = cand
+					break
+				}
 			}
 		}
 	}
