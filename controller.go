@@ -435,6 +435,20 @@ func (c *Controller) PID() int {
 	return sess.PID()
 }
 
+// Started reports whether the controller's helper session has been started.
+func (c *Controller) Started() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.session != nil
+}
+
+// Size returns the controller's last configured logical width and height.
+func (c *Controller) Size() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return int(c.width), int(c.height)
+}
+
 // Close shuts down the helper session and terminates its browser processes.
 func (c *Controller) Close() error {
 	c.mu.Lock()

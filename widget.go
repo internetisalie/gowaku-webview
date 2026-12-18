@@ -60,7 +60,13 @@ func (s *webViewState) InitState() {
 	if s.scale <= 0 {
 		s.scale = 1.0
 	}
-	if w.HTML != "" {
+	if s.ctrl.Started() {
+		s.started = true
+		s.width, s.height = s.ctrl.Size()
+		if f := s.ctrl.Frame(); f != nil {
+			s.img = paint.NewImage(f)
+		}
+	} else if w.HTML != "" {
 		_ = s.ctrl.LoadHTML(w.HTML, w.BaseURL)
 	} else if w.URL != "" {
 		_ = s.ctrl.LoadURL(w.URL)
