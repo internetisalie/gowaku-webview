@@ -123,7 +123,7 @@ func TestPhase4ScopedReportAndIsolation(t *testing.T) {
   const bg = getComputedStyle(document.body).backgroundColor;
   const img = document.getElementById('badge');
   if (!img.complete) await new Promise(r => img.onload = r);
-  const data = await (await fetch('./data.json')).json();
+  const data = await (await fetch('./assets/data.json')).json();
 
   let bBlocked = false;
   try { await fetch(%q); } catch (e) { bBlocked = true; }
