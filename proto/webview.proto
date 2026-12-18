@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package gowaku.webview.v1;
+
+option go_package = "github.com/internetisalie/gowaku-webview/internal/proto";
+
+enum NavigateAction {
+  NAVIGATE_ACTION_UNSPECIFIED = 0;
+  NAVIGATE_ACTION_BACK = 1;
+  NAVIGATE_ACTION_FORWARD = 2;
+  NAVIGATE_ACTION_RELOAD = 3;
+  NAVIGATE_ACTION_STOP = 4;
+}
+
+enum MouseKind {
+  MOUSE_KIND_UNSPECIFIED = 0;
+  MOUSE_KIND_MOVE = 1;
+  MOUSE_KIND_DOWN = 2;
+  MOUSE_KIND_UP = 3;
+  MOUSE_KIND_LEAVE = 4;
+}
+
+enum MouseButton {
+  MOUSE_BUTTON_LEFT = 0;
+  MOUSE_BUTTON_MIDDLE = 1;
+  MOUSE_BUTTON_RIGHT = 2;
+}
+
+enum KeyKind {
+  KEY_KIND_UNSPECIFIED = 0;
+  KEY_KIND_DOWN = 1;
+  KEY_KIND_UP = 2;
+}
+
+message Init {
+  uint32 protocol_version = 1;
+  uint32 size_gen = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  float scale = 5;
+  string cache_dir = 6;
+}
+
+message LoadURL {
+  uint32 nav_gen = 1;
+  string url = 2;
+}
+
+message LoadHTML {
+  uint32 nav_gen = 1;
+  string html = 2;
+  string base_url = 3;
+}
+
+message Navigate {
+  NavigateAction action = 1;
+}
+
+message Resize {
+  uint32 size_gen = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  float scale = 4;
+}
+
+message MouseEvent {
+  MouseKind kind = 1;
+  MouseButton button = 2;
+  int32 x = 3;
+  int32 y = 4;
+  uint32 modifiers = 5;
+  int32 click_count = 6;
+}
+
+message WheelEvent {
+  int32 x = 1;
+  int32 y = 2;
+  int32 delta_x = 3;
+  int32 delta_y = 4;
+  uint32 modifiers = 5;
+}
+
+message TextEvent {
+  string text = 1;
+}
+
+message KeyEvent {
+  KeyKind kind = 1;
+  int32 key_code = 2;
+  uint32 modifiers = 3;
+}
+
+message FocusEvent {
+  bool focused = 1;
+}
+
+message Close {}
+
+message HostMessage {
+  oneof payload {
+    Init init = 1;
+    LoadURL load_url = 2;
+    LoadHTML load_html = 3;
+    Navigate navigate = 4;
+    Resize resize = 5;
+    MouseEvent mouse = 6;
+    WheelEvent wheel = 7;
+    TextEvent text = 8;
+    KeyEvent key = 9;
+    FocusEvent focus = 10;
+    Close close = 11;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  string cef_version = 2;
+}
+
+message Ready {}
+
+message TitleEvent {
+  string title = 1;
+}
+
+message LoadingEvent {
+  bool loading = 1;
+  bool can_go_back = 2;
+  bool can_go_forward = 3;
+}
+
+message NavigatedEvent {
+  uint32 nav_gen = 1;
+  string url = 2;
+}
+
+message LoadErrorEvent {
+  uint32 nav_gen = 1;
+  int32 error_code = 2;
+  string error_text = 3;
+  string failed_url = 4;
+}
+
+message ClosedEvent {}
+
+message FatalEvent {
+  int32 code = 1;
+  string message = 2;
+}
+
+message HelperMessage {
+  oneof payload {
+    Hello hello = 1;
+    Ready ready = 2;
+    TitleEvent title = 3;
+    LoadingEvent loading = 4;
+    NavigatedEvent navigated = 5;
+    LoadErrorEvent load_error = 6;
+    ClosedEvent closed = 7;
+    FatalEvent fatal = 8;
+  }
+}

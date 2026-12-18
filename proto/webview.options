@@ -1,0 +1,2 @@
+# nanopb options: use dynamic allocation (PB_ENABLE_MALLOC) for variable-length strings.
+* type:FT_POINTER
