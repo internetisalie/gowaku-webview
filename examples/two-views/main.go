@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build (linux && amd64) || (darwin && arm64)
 
 package main
 
@@ -295,12 +295,19 @@ func main() {
 		} else {
 			var candidates []string
 			if exe, err := os.Executable(); err == nil {
-				candidates = append(candidates, filepath.Join(filepath.Dir(exe), "cef-runtime", "gowaku-webview-helper"))
+				dir := filepath.Dir(exe)
+				candidates = append(candidates,
+					filepath.Join(dir, "cef-runtime", "gowaku-webview-helper"),
+					filepath.Join(dir, "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
+					filepath.Join(dir, "cef-runtime", "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
+				)
 			}
 			if wd, err := os.Getwd(); err == nil {
 				candidates = append(candidates,
 					filepath.Join(wd, "bin", "cef-runtime", "gowaku-webview-helper"),
+					filepath.Join(wd, "bin", "cef-runtime", "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
 					filepath.Join(wd, "..", "..", "bin", "cef-runtime", "gowaku-webview-helper"),
+					filepath.Join(wd, "..", "..", "bin", "cef-runtime", "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
 				)
 			}
 			for _, cand := range candidates {

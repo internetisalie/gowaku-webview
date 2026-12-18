@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Linux build and runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            gcc make curl bzip2 lbzip2 xvfb xauth dbus-x11 \
+            mesa-vulkan-drivers libvulkan1 \
+            libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libx11-xcb1 \
+            libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 \
+            libgl1 libgbm1 libdrm2 \
+            libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
+            libcups2 libpango-1.0-0 libcairo2 libasound2t64 \
+            libfontconfig1 fonts-dejavu-core
+      - name: Cache CEF and nanopb
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gowaku-webview
+          key: cef-158.0.7-nanopb-0.4.9.1-linux-amd64
+      - name: Unit tests
+        run: make test
+      - name: Build and verify two-views + HiDPI
+        run: make check-two-views
+      - name: Package and verify relocatable bundle
+        run: make check-bundle
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cache CEF and nanopb
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gowaku-webview
+          key: cef-158.0.7-nanopb-0.4.9.1-darwin-arm64
+      - name: Unit tests
+        run: make test
+      - name: Build helper bundle and two-views harness
+        run: make package
+      - name: Verify code signature
+        run: codesign --verify --deep --strict bin/cef-runtime/GowakuWebViewHelper.app

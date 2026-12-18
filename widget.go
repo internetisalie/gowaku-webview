@@ -104,16 +104,19 @@ func (s *webViewState) Dispose() {
 	s.StateBase.Dispose()
 }
 
-func (s *webViewState) ensureSize(w, h int) {
+func (s *webViewState) ensureSize(w, h int, scale float32) {
 	if w <= 0 || h <= 0 {
 		return
+	}
+	if scale <= 0 {
+		scale = 1.0
 	}
 	if !s.started {
 		s.started = true
 		s.width = w
 		s.height = h
+		s.scale = scale
 		ctrl := s.ctrl
-		scale := s.scale
 		onErr := s.Widget().(WebView).OnError
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -128,18 +131,26 @@ func (s *webViewState) ensureSize(w, h int) {
 		}()
 		return
 	}
-	if s.width != w || s.height != h {
+	if s.width != w || s.height != h || s.scale != scale {
 		s.width = w
 		s.height = h
-		_ = s.ctrl.Resize(w, h, s.scale)
+		s.scale = scale
+		_ = s.ctrl.Resize(w, h, scale)
 	}
 }
 
-func (s *webViewState) Build(core.BuildContext) core.Widget {
+func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 	wv := s.Widget().(WebView)
 	label := wv.Label
 	if label == "" {
 		label = "WebView"
+	}
+	scale := wv.Scale
+	if scale <= 0 {
+		scale = basic.MediaQueryOf(ctx).Scale
+	}
+	if scale <= 0 {
+		scale = 1.0
 	}
 
 	return basic.LayoutBuilder{
@@ -147,7 +158,7 @@ func (s *webViewState) Build(core.BuildContext) core.Widget {
 			w := int(math.Round(float64(c.MaxW)))
 			h := int(math.Round(float64(c.MaxH)))
 			if !math.IsInf(float64(c.MaxW), 0) && !math.IsInf(float64(c.MaxH), 0) && w > 0 && h > 0 {
-				s.ensureSize(w, h)
+				s.ensureSize(w, h, scale)
 			} else {
 				if w <= 0 || math.IsInf(float64(c.MaxW), 0) {
 					w = 640
@@ -155,7 +166,7 @@ func (s *webViewState) Build(core.BuildContext) core.Widget {
 				if h <= 0 || math.IsInf(float64(c.MaxH), 0) {
 					h = 480
 				}
-				s.ensureSize(w, h)
+				s.ensureSize(w, h, scale)
 			}
 
 			pic := basic.Image{

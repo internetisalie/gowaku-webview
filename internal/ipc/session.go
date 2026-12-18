@@ -70,9 +70,16 @@ func ResolveHelperPath(explicit string) (string, error) {
 		return env, nil
 	}
 	if exe, err := os.Executable(); err == nil {
-		cand := filepath.Join(filepath.Dir(exe), "gowaku-webview-helper")
-		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
-			return cand, nil
+		dir := filepath.Dir(exe)
+		candidates := []string{
+			filepath.Join(dir, "gowaku-webview-helper"),
+			filepath.Join(dir, "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
+			filepath.Join(dir, "..", "Frameworks", "GowakuWebViewHelper.app", "Contents", "MacOS", "GowakuWebViewHelper"),
+		}
+		for _, cand := range candidates {
+			if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+				return cand, nil
+			}
 		}
 	}
 	if p, err := exec.LookPath("gowaku-webview-helper"); err == nil {

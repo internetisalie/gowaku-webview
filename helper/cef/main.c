@@ -18,11 +18,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include "mac_init.h"
+#endif
 
 #define PROTOCOL_VERSION 1u
 #define MAX_CONTROL_BYTES (16u * 1024u * 1024u)
@@ -644,13 +649,33 @@ int main(int argc, char **argv) {
     }
     pb_release(gowaku_webview_v1_HostMessage_fields, &init_msg);
 
+#ifdef __APPLE__
+    gowaku_mac_init();
+    char fw_path[PATH_MAX];
+    if (gowaku_mac_framework_path(fw_path, sizeof(fw_path)) == 0) {
+        cef_str_from_utf8(fw_path, &settings.framework_dir_path);
+    }
+    char sub_path[PATH_MAX];
+    if (gowaku_mac_subprocess_path(sub_path, sizeof(sub_path)) == 0) {
+        cef_str_from_utf8(sub_path, &settings.browser_subprocess_path);
+    }
+#endif
+
     if (!cef_initialize(&args, &settings, NULL, NULL)) {
         cef_string_clear(&settings.root_cache_path);
+#ifdef __APPLE__
+        cef_string_clear(&settings.framework_dir_path);
+        cef_string_clear(&settings.browser_subprocess_path);
+#endif
         send_fatal(s, 5, "cef_initialize failed");
         free(s);
         return 5;
     }
     cef_string_clear(&settings.root_cache_path);
+#ifdef __APPLE__
+    cef_string_clear(&settings.framework_dir_path);
+    cef_string_clear(&settings.browser_subprocess_path);
+#endif
 
     /* Wire up per-session handlers. */
     init_base(&s->client.base.base, sizeof(s->client.base));
@@ -710,7 +735,13 @@ int main(int argc, char **argv) {
     read_buf_t rb = {0};
 
     while (!s->closed) {
+#ifdef __APPLE__
+        void *pool = gowaku_mac_pool_push();
+#endif
         cef_do_message_loop_work();
+#ifdef __APPLE__
+        gowaku_mac_pool_pop(pool);
+#endif
         if (!s->closing) {
             if (read_buf_ensure(&rb, 16384) == 0) {
                 ssize_t n = read(s->ctrl_in_fd, rb.buf + rb.len, rb.cap - rb.len);
