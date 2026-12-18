@@ -256,18 +256,22 @@ func (s *Session) handshake(ctx context.Context, r io.Reader, width, height uint
 		return fmt.Errorf("send init: %w", err)
 	}
 
-	// Wait for Ready (or Fatal).
-	readyMsg, err := readOne()
-	if err != nil {
-		return fmt.Errorf("read helper ready: %w", err)
+	// Wait for Ready (or Fatal), tolerating early lifecycle events emitted during browser creation.
+	for {
+		readyMsg, err := readOne()
+		if err != nil {
+			return fmt.Errorf("read helper ready: %w", err)
+		}
+		if readyMsg.Fatal != nil {
+			return fmt.Errorf("helper fatal (%d): %s", readyMsg.Fatal.Code, readyMsg.Fatal.Message)
+		}
+		if readyMsg.Ready != nil {
+			return nil
+		}
+		if s.onEvent != nil {
+			s.onEvent(readyMsg)
+		}
 	}
-	if readyMsg.Fatal != nil {
-		return fmt.Errorf("helper fatal (%d): %s", readyMsg.Fatal.Code, readyMsg.Fatal.Message)
-	}
-	if readyMsg.Ready == nil {
-		return fmt.Errorf("expected helper ready, got %+v", readyMsg)
-	}
-	return nil
 }
 
 // CEFVersion returns the CEF version reported by the helper during handshake.

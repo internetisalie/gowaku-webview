@@ -66,6 +66,7 @@ struct session_s {
     uint32_t width;
     uint32_t height;
     float scale;
+    int ready;
     int closed;
     int closing;
 
@@ -290,6 +291,7 @@ static void CEF_CALLBACK render_on_paint(
 static void CEF_CALLBACK display_on_title(cef_display_handler_t *self, cef_browser_t *b, const cef_string_t *title) {
     (void)b;
     display_wrap_t *w = (display_wrap_t *)self;
+    if (!w->sess->ready || w->sess->closing) return;
     char *u8 = utf8_from_cef_str(title);
     if (!u8) return;
     gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
@@ -309,6 +311,7 @@ static void CEF_CALLBACK load_on_state_change(
 ) {
     (void)b;
     load_wrap_t *w = (load_wrap_t *)self;
+    if (!w->sess->ready || w->sess->closing) return;
     gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
     msg.which_payload = gowaku_webview_v1_HelperMessage_loading_tag;
     msg.payload.loading.loading = is_loading != 0;
@@ -327,6 +330,7 @@ static void CEF_CALLBACK load_on_end(
     (void)http_status_code;
     if (!frame || !frame->is_main(frame)) return;
     load_wrap_t *w = (load_wrap_t *)self;
+    if (!w->sess->ready || w->sess->closing) return;
     cef_string_userfree_t url_str = frame->get_url(frame);
     char *u8 = utf8_from_cef_str(url_str);
     if (url_str) cef_string_userfree_free(url_str);
@@ -697,6 +701,8 @@ int main(int argc, char **argv) {
         if (send_helper_msg(s, &ready) != 0) {
             s->closing = 1;
             s->host->close_browser(s->host, 1);
+        } else {
+            s->ready = 1;
         }
     }
 
