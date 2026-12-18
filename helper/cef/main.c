@@ -6,6 +6,7 @@
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
 #include "include/capi/cef_client_capi.h"
+#include "include/capi/cef_command_line_capi.h"
 #include "include/capi/cef_display_handler_capi.h"
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
@@ -88,6 +89,7 @@ struct session_s {
     uint32_t shm_slot_idx;
     uint32_t last_painted_size_gen;
 
+    cef_app_t app;
     client_wrap_t client;
     render_wrap_t render;
     display_wrap_t display;
@@ -225,6 +227,24 @@ static void init_base(cef_base_ref_counted_t *b, size_t sz) {
     b->release = ref_release;
     b->has_one_ref = ref_has_one;
     b->has_at_least_one_ref = ref_has_at_least_one;
+}
+
+/* cef_app_t callback: disable hardware GPU process for CPU OSR stability. */
+static void CEF_CALLBACK app_on_before_cmd_line(
+    cef_app_t *self,
+    const cef_string_t *process_type,
+    cef_command_line_t *cmd_line
+) {
+    (void)self;
+    (void)process_type;
+    if (!cmd_line) return;
+    cef_string_t sw1 = {0}, sw2 = {0};
+    cef_str_from_utf8("disable-gpu", &sw1);
+    cef_str_from_utf8("disable-gpu-compositing", &sw2);
+    cmd_line->append_switch(cmd_line, &sw1);
+    cmd_line->append_switch(cmd_line, &sw2);
+    cef_string_clear(&sw1);
+    cef_string_clear(&sw2);
 }
 
 /* cef_client_t callbacks */
@@ -857,7 +877,10 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    if (!cef_initialize(&args, &settings, NULL, NULL)) {
+    init_base(&s->app.base, sizeof(s->app));
+    s->app.on_before_command_line_processing = app_on_before_cmd_line;
+
+    if (!cef_initialize(&args, &settings, &s->app, NULL)) {
         cef_string_clear(&settings.root_cache_path);
 #ifdef __APPLE__
         cef_string_clear(&settings.framework_dir_path);

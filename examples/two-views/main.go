@@ -80,7 +80,9 @@ func (a app) CreateState() core.State {
 
 func (s *appState) InitState() {
 	w := s.Widget().(app)
-	opts := []webview.Option{}
+	opts := []webview.Option{
+		webview.WithTransport(webview.TransportSHMDirty),
+	}
 	if w.helperPath != "" {
 		opts = append(opts, webview.WithHelperPath(w.helperPath))
 	}
