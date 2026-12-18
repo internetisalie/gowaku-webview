@@ -206,7 +206,6 @@ func (s *appState) Build(core.BuildContext) core.Widget {
 	w := s.Widget().(app)
 
 	toolbar := basic.Row{
-		Gap: 8,
 		Children: []core.Widget{
 			control.Button{Label: "A -> /a2", OnPress: func() { _ = s.ctrlA.LoadURL(w.baseURL + "/a2") }},
 			control.Button{Label: "A Back", OnPress: func() { _ = s.ctrlA.Back() }},
@@ -247,15 +246,15 @@ func (s *appState) Build(core.BuildContext) core.Widget {
 				}
 			},
 		}
-		flexA, flexB := float32(1), float32(1)
+		flexA, flexB := 1, 1
 		if s.narrowA {
 			flexA, flexB = 1, 2
 		}
 		body = basic.Row{
 			Cross: layout.CrossStretch,
-			Gap:   8,
 			Children: []core.Widget{
 				basic.Expanded{Flex: flexA, Child: viewA},
+				basic.SizedBox{Width: 8},
 				basic.Expanded{Flex: flexB, Child: viewB},
 			},
 		}
@@ -268,9 +267,9 @@ func (s *appState) Build(core.BuildContext) core.Widget {
 		Padding: geom.All(8),
 		Child: basic.Column{
 			Cross: layout.CrossStretch,
-			Gap:   8,
 			Children: []core.Widget{
 				basic.SizedBox{Height: 36, Child: toolbar},
+				basic.SizedBox{Height: 8},
 				basic.Expanded{Child: body},
 			},
 		},
