@@ -300,10 +300,18 @@ static void CEF_CALLBACK app_on_before_cmd_line(
 
     cef_string_t k = {0}, v = {0};
     cef_str_from_utf8("disable-features", &k);
-    cef_str_from_utf8("Vulkan", &v);
+    cef_str_from_utf8("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE", &v);
     cmd_line->append_switch_with_value(cmd_line, &k, &v);
     cef_string_clear(&k);
     cef_string_clear(&v);
+
+    if (!getenv("GOWAKU_WEBVIEW_DEBUG")) {
+        cef_str_from_utf8("log-level", &k);
+        cef_str_from_utf8("3", &v);
+        cmd_line->append_switch_with_value(cmd_line, &k, &v);
+        cef_string_clear(&k);
+        cef_string_clear(&v);
+    }
 }
 
 /* cef_client_t callbacks */
@@ -1344,7 +1352,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    cef_settings_t settings = {.size = sizeof(settings), .windowless_rendering_enabled = 1, .no_sandbox = 1};
+    cef_settings_t settings = {
+        .size = sizeof(settings),
+        .windowless_rendering_enabled = 1,
+        .no_sandbox = 1,
+        .log_severity = getenv("GOWAKU_WEBVIEW_DEBUG") ? LOGSEVERITY_DEFAULT : LOGSEVERITY_FATAL,
+    };
     if (init_msg.payload.init.cache_dir && init_msg.payload.init.cache_dir[0] != '\0') {
         cef_str_from_utf8(init_msg.payload.init.cache_dir, &settings.root_cache_path);
     }
