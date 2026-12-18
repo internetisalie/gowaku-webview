@@ -10,6 +10,7 @@ import (
 
 	"github.com/internetisalie/gowaku-webview/internal/ipc"
 	"github.com/internetisalie/gowaku-webview/internal/proto"
+	wvruntime "github.com/internetisalie/gowaku-webview/runtime"
 )
 
 // ErrIncompatibleHelper indicates the native helper binary uses a different IPC protocol version.
@@ -88,6 +89,7 @@ type Option func(*controllerConfig)
 
 type controllerConfig struct {
 	helperPath string
+	runtimeMgr *wvruntime.Manager
 	cacheDir   string
 	scale      float32
 	transport  TransportMode
@@ -99,6 +101,12 @@ type controllerConfig struct {
 // WithHelperPath sets an explicit path to the native gowaku-webview-helper binary.
 func WithHelperPath(path string) Option {
 	return func(c *controllerConfig) { c.helperPath = path }
+}
+
+// WithRuntimeManager configures automatic helper discovery via a runtime.Manager
+// (dev path -> application bundle -> versioned runtime cache).
+func WithRuntimeManager(m *wvruntime.Manager) Option {
+	return func(c *controllerConfig) { c.runtimeMgr = m }
 }
 
 // WithCacheDir sets the CEF cache directory for this session. Empty uses an ephemeral temp directory.
@@ -216,8 +224,18 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 	c.height = uint32(height)
 	c.scale = scale
 	c.crashed = false
+	helperPath := c.cfg.helperPath
+	mgr := c.cfg.runtimeMgr
+	if helperPath == "" && mgr != nil {
+		p, _, err := mgr.Resolve()
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		helperPath = p
+	}
 	cfg := ipc.Config{
-		HelperPath:       c.cfg.helperPath,
+		HelperPath:       helperPath,
 		Width:            c.width,
 		Height:           c.height,
 		Scale:            c.scale,

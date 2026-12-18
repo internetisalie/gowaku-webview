@@ -7,17 +7,22 @@ NANOPB_VER := 0.4.9.1
 
 ifeq ($(UNAME_S),Darwin)
   PLATFORM := darwin-arm64
+  TARGET_OS := darwin
+  TARGET_ARCH := arm64
   CEF_NAME := cef_binary_$(CEF_VER)_macosarm64_minimal
   CEF_SHA256 ?=
   NANOPB_NAME := nanopb-$(NANOPB_VER)-macosx-x86
   SHA256_CMD := shasum -a 256 -c -
 else
   PLATFORM := linux-amd64
+  TARGET_OS := linux
+  TARGET_ARCH := amd64
   CEF_NAME := cef_binary_$(CEF_VER)_linux64_minimal
   CEF_SHA256 := c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
   NANOPB_NAME := nanopb-$(NANOPB_VER)-linux-x86
   SHA256_CMD := sha256sum -c -
 endif
+RUNTIME_VER ?= cef-158.0.7-r1
 
 CACHE_DIR := $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/gowaku-webview
 CEF_DIR ?= $(CACHE_DIR)/$(CEF_NAME)
@@ -27,7 +32,7 @@ OUT_DIR ?= bin/cef-runtime
 DIST_DIR ?= dist
 CC ?= cc
 
-.PHONY: test cef nanopb generate helper harness build run package check-two-views check-bundle clean
+.PHONY: test cef nanopb generate helper harness build run package package-runtime manifest check-two-views check-bundle check-runtime clean
 
 test:
 	CGO_ENABLED=0 go test -v ./...
@@ -141,14 +146,47 @@ package: build
 	rm -rf "$$stage"; \
 	echo "Packaged $(DIST_DIR)/gowaku-webview-$(PLATFORM).tar.gz"
 
+package-runtime: helper
+	@mkdir -p "$(DIST_DIR)"
+	@stage="$(DIST_DIR)/runtime-stage-$(PLATFORM)"; \
+	rm -rf "$$stage"; \
+	mkdir -p "$$stage"; \
+	cp "$(CEF_DIR)/LICENSE.txt" "$(CEF_DIR)/CREDITS.html" "$$stage/"; \
+	if [ "$(UNAME_S)" = "Darwin" ]; then \
+	  cp -R "$(HELPER_APP)" "$$stage/"; \
+	else \
+	  cp -rL "$(OUT_DIR)"/* "$$stage/"; \
+	fi; \
+	tar -C "$$stage" -czf "$(DIST_DIR)/gowaku-webview-runtime-$(PLATFORM).tar.gz" .; \
+	rm -rf "$$stage"; \
+	echo "Packaged $(DIST_DIR)/gowaku-webview-runtime-$(PLATFORM).tar.gz"
+
+manifest: package-runtime
+	@test -n "$(MANIFEST_PRIV_KEY)" || (echo "Set MANIFEST_PRIV_KEY=<path-to-ed25519-privkey>" >&2; exit 2)
+	@test -n "$(MANIFEST_ARCHIVE_URL)" || (echo "Set MANIFEST_ARCHIVE_URL=<https://...>" >&2; exit 2)
+	CGO_ENABLED=0 go run ./cmd/gwv-manifest sign \
+	  -priv "$(MANIFEST_PRIV_KEY)" \
+	  -key-id "$(or $(MANIFEST_KEY_ID),release-v1)" \
+	  -version "$(RUNTIME_VER)" \
+	  -platform "$(TARGET_OS)" \
+	  -arch "$(TARGET_ARCH)" \
+	  -cef-version "$(CEF_VER)" \
+	  -archive "$(DIST_DIR)/gowaku-webview-runtime-$(PLATFORM).tar.gz" \
+	  -url "$(MANIFEST_ARCHIVE_URL)" \
+	  -out "$(DIST_DIR)/manifest.json"
+
 check-two-views: build
 	cd examples/two-views && GOWAKU_WEBVIEW_HELPER="$(CURDIR)/$(HELPER_BIN)" \
 	  TWO_VIEWS_BIN="$(CURDIR)/bin/two-views" \
-	  dbus-run-session -- xvfb-run -a go test -v -tags integration .
+	  dbus-run-session -- xvfb-run -a go test -count=1 -v -tags integration .
 
 check-bundle: package
 	cd examples/two-views && BUNDLE_ARCHIVE="$(CURDIR)/$(DIST_DIR)/gowaku-webview-$(PLATFORM).tar.gz" \
-	  dbus-run-session -- xvfb-run -a go test -v -tags integration -run TestPackagedBundle .
+	  dbus-run-session -- xvfb-run -a go test -count=1 -v -tags integration -run TestPackagedBundle .
+
+check-runtime: package-runtime
+	cd examples/two-views && RUNTIME_ARCHIVE="$(CURDIR)/$(DIST_DIR)/gowaku-webview-runtime-$(PLATFORM).tar.gz" \
+	  dbus-run-session -- xvfb-run -a go test -count=1 -v -tags integration -run TestPhase5RuntimeDistribution .
 
 clean:
 	rm -rf bin "$(GEN_DIR)" "$(DIST_DIR)"
