@@ -466,10 +466,30 @@ static void CEF_CALLBACK res_get_headers(
     pthread_mutex_unlock(&rh->sess->res_mu);
 
     response->set_status(response, status);
+    cef_string_t st = {0};
+    cef_str_from_utf8(status == 200 ? "OK" : (status == 404 ? "Not Found" : "Error"), &st);
+    response->set_status_text(response, &st);
+    cef_string_clear(&st);
+
+    /* CEF set_mime_type expects bare MIME type without "; charset=...". */
+    const char *semi = strchr(mime, ';');
+    char *bare_mime = semi ? strndup(mime, (size_t)(semi - mime)) : strdup(mime);
     cef_string_t mt = {0};
-    cef_str_from_utf8(mime, &mt);
+    cef_str_from_utf8(bare_mime ? bare_mime : "application/octet-stream", &mt);
     response->set_mime_type(response, &mt);
     cef_string_clear(&mt);
+    free(bare_mime);
+
+    if (semi) {
+        const char *cs = strstr(semi, "charset=");
+        if (cs) {
+            cs += 8;
+            cef_string_t cstr = {0};
+            cef_str_from_utf8(cs, &cstr);
+            response->set_charset(response, &cstr);
+            cef_string_clear(&cstr);
+        }
+    }
     *response_length = (int64_t)blen;
 }
 
