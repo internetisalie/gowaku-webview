@@ -229,7 +229,7 @@ static void init_base(cef_base_ref_counted_t *b, size_t sz) {
     b->has_at_least_one_ref = ref_has_at_least_one;
 }
 
-/* cef_app_t callback: disable Vulkan on Wayland OSR where Ozone/Wayland rejects it. */
+/* cef_app_t callback: disable Component Updater and Wayland-incompatible Vulkan in OSR. */
 static void CEF_CALLBACK app_on_before_cmd_line(
     cef_app_t *self,
     const cef_string_t *process_type,
@@ -239,9 +239,16 @@ static void CEF_CALLBACK app_on_before_cmd_line(
     (void)process_type;
     if (!cmd_line) return;
     cef_string_t sw = {0};
-    cef_str_from_utf8("disable-vulkan", &sw);
+    cef_str_from_utf8("disable-component-update", &sw);
     cmd_line->append_switch(cmd_line, &sw);
     cef_string_clear(&sw);
+
+    cef_string_t k = {0}, v = {0};
+    cef_str_from_utf8("disable-features", &k);
+    cef_str_from_utf8("Vulkan", &v);
+    cmd_line->append_switch_with_value(cmd_line, &k, &v);
+    cef_string_clear(&k);
+    cef_string_clear(&v);
 }
 
 /* cef_client_t callbacks */
