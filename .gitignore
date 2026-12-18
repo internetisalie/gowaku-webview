@@ -1,6 +1,7 @@
 .loom/
 bin/
 dist/
+helper/cef/gen/
 *.out
 *.log
 *.xwd
