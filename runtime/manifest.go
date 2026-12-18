@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -104,7 +105,11 @@ func VerifyManifest(raw []byte, trustedKeys map[string]ed25519.PublicKey) (*Mani
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return nil, ErrInvalidSignature
 	}
-	if len(env.Payload) == 0 || !ed25519.Verify(pub, env.Payload, sig) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, env.Payload); err != nil {
+		return nil, fmt.Errorf("runtime: compact manifest payload: %w", err)
+	}
+	if compact.Len() == 0 || !ed25519.Verify(pub, compact.Bytes(), sig) {
 		return nil, ErrInvalidSignature
 	}
 	var m Manifest
