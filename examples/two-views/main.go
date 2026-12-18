@@ -111,7 +111,9 @@ func (s *appState) runAutoSequence(baseURL string) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		fmt.Fprintf(os.Stderr, "TIMEOUT waiting for %s\n", desc)
+		fmt.Fprintf(os.Stderr, "TIMEOUT waiting for %s (A: title=%q url=%q frame=%v pid=%d | B: title=%q url=%q frame=%v pid=%d)\n",
+			desc, s.ctrlA.Title(), s.ctrlA.URL(), s.ctrlA.Frame() != nil, s.ctrlA.PID(),
+			s.ctrlB.Title(), s.ctrlB.URL(), s.ctrlB.Frame() != nil, s.ctrlB.PID())
 		s.shutdownAndExit(1)
 	}
 
@@ -227,7 +229,11 @@ func (s *appState) Build(core.BuildContext) core.Widget {
 		Controller: s.ctrlB,
 		URL:        w.baseURL + "/b1",
 		Label:      "WebView B",
+		OnError: func(err error) {
+			fmt.Fprintf(os.Stderr, "ERROR viewB: %v\n", err)
+		},
 		OnEvent: func(ev webview.Event) {
+			fmt.Printf("EVENT viewB kind=%d title=%q url=%q err=%q\n", ev.Kind, ev.Title, ev.URL, ev.LoadError.Text)
 			if ev.Kind == webview.EventTitle {
 				s.SetState(func() { s.titleB = ev.Title })
 			}
@@ -240,7 +246,11 @@ func (s *appState) Build(core.BuildContext) core.Widget {
 			Controller: s.ctrlA,
 			URL:        w.baseURL + "/a1",
 			Label:      "WebView A",
+			OnError: func(err error) {
+				fmt.Fprintf(os.Stderr, "ERROR viewA: %v\n", err)
+			},
 			OnEvent: func(ev webview.Event) {
+				fmt.Printf("EVENT viewA kind=%d title=%q url=%q err=%q\n", ev.Kind, ev.Title, ev.URL, ev.LoadError.Text)
 				if ev.Kind == webview.EventTitle {
 					s.SetState(func() { s.titleA = ev.Title })
 				}
