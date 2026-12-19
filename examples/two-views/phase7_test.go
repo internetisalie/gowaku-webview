@@ -28,7 +28,7 @@ func TestPhase7MessagingOptInAndIndependence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	prov := webview.MapProvider{
+	prov := webview.MapProvider(map[string]webview.ResourceResponse{
 		"/index.html": {
 			MIMEType: "text/html; charset=utf-8",
 			Body: []byte(`<!doctype html><html><body style="margin:0"><div style="height:150px">Sizing only</div><script>
@@ -39,7 +39,7 @@ window.addEventListener('load', function() {
 });
 </script></body></html>`),
 		},
-	}
+	})
 
 	ctrl := webview.NewController(
 		webview.WithHelperPath(helperPath),
@@ -149,10 +149,10 @@ else {
 }
 </script></body></html>`
 
-	prov := webview.MapProvider{
+	prov := webview.MapProvider(map[string]webview.ResourceResponse{
 		"/chart.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(chartHTML)},
 		"/other.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(otherHTML)},
-	}
+	})
 
 	ctrl := webview.NewController(
 		webview.WithHelperPath(helperPath),
