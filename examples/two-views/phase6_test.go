@@ -70,8 +70,8 @@ func TestPhase6ContentSizingRemeasureAndLoopGuard(t *testing.T) {
 body { margin: 8px; font: 16px/24px sans-serif; }
 #extra { display: none; height: 220px; background: #264653; }
 </style></head><body>
+<button id="btn" style="display:block;width:160px;height:36px;" onclick="document.getElementById('extra').style.display='block'; setTimeout(window.addDelayedImg, 80);">Expand</button>
 <p id="text">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
-<button id="btn" style="width:160px;height:36px;" onclick="document.getElementById('extra').style.display='block'">Expand</button>
 <div id="extra">Expanded block</div>
 <div id="imgslot"></div>
 <script>
@@ -114,19 +114,14 @@ window.addDelayedImg = function() {
 	})
 	t.Logf("widened back to width=480: %+v", m3)
 
-	// 4. Trigger DOM mutation via click on Expand button (or keyboard/click).
-	// Click near the button (bottom of the text block). Let's trigger via focus+Tab+Enter or click.
-	// Even cleaner: focus + Tab -> button -> Space/Enter triggers onclick reliably regardless of font metrics.
-	_ = ctrl.SendFocus(true)
-	_ = ctrl.SendKey(proto.KeyDown, 9, 0) // Tab to #btn
-	_ = ctrl.SendKey(proto.KeyUp, 9, 0)
-	_ = ctrl.SendKey(proto.KeyDown, 13, 0) // Enter activates #btn
-	_ = ctrl.SendKey(proto.KeyUp, 13, 0)
+	// 4. Trigger DOM mutation + delayed image load by clicking #btn at (40, 24).
+	_ = ctrl.SendMouse(proto.MouseDown, proto.MouseButtonLeft, 40, 24, 0, 1)
+	_ = ctrl.SendMouse(proto.MouseUp, proto.MouseButtonLeft, 40, 24, 0, 1)
 
-	m4 := waitContentMetrics(t, metricsCh, "expanded height after script mutation", func(m webview.ContentMetrics) bool {
-		return m.ContentHeight >= m3.ContentHeight+180
+	m4 := waitContentMetrics(t, metricsCh, "expanded height after script mutation + delayed image", func(m webview.ContentMetrics) bool {
+		return m.ContentHeight >= m3.ContentHeight+340
 	})
-	t.Logf("expanded via DOM mutation: %+v", m4)
+	t.Logf("expanded via DOM mutation + delayed image: %+v", m4)
 
 	// 5. Verify hostile viewport-relative CSS (min-height: calc(100vh + 40px)) does NOT loop infinitely.
 	loopHTML := `<!doctype html><html><head><title>LoopTest</title><style>
