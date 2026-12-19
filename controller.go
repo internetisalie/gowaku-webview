@@ -93,11 +93,11 @@ type Event struct {
 type Option func(*controllerConfig)
 
 type controllerConfig struct {
-	helperPath string
-	runtimeMgr *wvruntime.Manager
-	cacheDir   string
-	scale      float32
-	transport  TransportMode
+	helperPath    string
+	runtimeMgr    *wvruntime.Manager
+	cacheDir      string
+	scale         float32
+	transport     TransportMode
 	policy        Policy
 	resources     ResourceProvider
 	contentSizing bool
@@ -177,21 +177,21 @@ type Controller struct {
 	cfg    controllerConfig
 	origin string
 
-	mu          sync.Mutex
-	session     *ipc.Session
-	closed      bool
-	crashed     bool
-	hidden      bool
-	width       uint32
-	height      uint32
-	scale       float32
-	lastURL     string
-	lastHTML    string
-	lastBase    string
-	hasContent  bool
-	title       string
-	url         string
-	cursor      CursorType
+	mu             sync.Mutex
+	session        *ipc.Session
+	closed         bool
+	crashed        bool
+	hidden         bool
+	width          uint32
+	height         uint32
+	scale          float32
+	lastURL        string
+	lastHTML       string
+	lastBase       string
+	hasContent     bool
+	title          string
+	url            string
+	cursor         CursorType
 	loading        LoadingState
 	contentMetrics ContentMetrics
 	effectiveH     int
@@ -837,6 +837,55 @@ func (c *Controller) EffectiveHeight() int {
 		return c.effectiveH
 	}
 	return int(c.height)
+}
+
+// MaxHeight returns the cap of content sizing, 0 for none.
+func (c *Controller) MaxHeight() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg.maxHeight
+}
+
+// SetMaxHeight changes the cap of content sizing, 0 for none. The viewport takes the height of
+// the latest measurement under the new cap at once, as when a view is expanded, without waiting
+// for the page to report again. It does nothing without content sizing.
+func (c *Controller) SetMaxHeight(maxHeight int) error {
+	maxHeight = max(maxHeight, 0)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ipc.ErrSessionClosed
+	}
+	if !c.cfg.contentSizing || c.cfg.maxHeight == maxHeight {
+		c.mu.Unlock()
+		return nil
+	}
+	c.cfg.maxHeight = maxHeight
+	m := c.contentMetrics
+	if m.ContentHeight <= 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	targetH := ClampContentHeight(m.ContentHeight, c.cfg.minHeight, maxHeight)
+	if targetH == c.effectiveH {
+		c.mu.Unlock()
+		return nil
+	}
+	// A new cap is not a resize loop: the guard starts again from it.
+	c.loopGuard.Reset()
+	c.loopGuard.Allow(int(c.width), targetH, time.Now())
+	c.effectiveH = targetH
+	c.height = uint32(targetH)
+	w, sc, sess, onCS := int(c.width), c.scale, c.session, c.onContentSize
+	c.mu.Unlock()
+	var err error
+	if sess != nil && w > 0 {
+		_, err = sess.Resize(uint32(w), uint32(targetH), sc)
+	}
+	if onCS != nil {
+		onCS(m, targetH)
+	}
+	return err
 }
 
 // CanConsumeScroll reports whether a capped ContentHeight view should consume a

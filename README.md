@@ -8,6 +8,8 @@ Reusable offscreen Chromium (CEF) WebView add-on for [Gowaku](https://github.com
 - **Native helper (`helper/cef/main.c`):** links against the pinned prebuilt CEF C API and `nanopb` (`-DPB_ENABLE_MALLOC`). One helper process per session.
 - **Protocol spec:** [docs/protocol.md](docs/protocol.md) and [proto/webview.proto](proto/webview.proto).
 - **Keyboard:** a focused `WebView` forwards the keys it maps to the page; the keys in `WebView.PassKeys` (nil by default) it leaves unhandled, so they reach the focus targets above it, as Escape reaches a dialog.
+- **Content sizing:** a `WebView` with `Sizing: ContentHeight` takes the page's measured height up to `MaxHeight`, 0 for none. A new `MaxHeight`, or `Controller.SetMaxHeight`, resizes the browser viewport to the latest measurement under the new cap at once.
+- **Delivery:** a `WebView` takes frames, events and heights on the UI goroutine through its State's `Poster`, so it renders under `gowakutest` as it does under `gowaku.Run`.
 - **Harness (`examples/two-views/`):** standalone Gowaku module consuming `github.com/internetisalie/gowaku-webview` to exercise two independent, resizable views and clean shutdown.
 
 ## Build and verify (Linux amd64)

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/core"
 	"github.com/bankai-tensei/gowaku/input"
 	"github.com/bankai-tensei/gowaku/layout"
@@ -29,9 +28,12 @@ type WebView struct {
 	Label      string
 	Scale      float32
 	Sizing     SizingMode
-	MaxHeight  int
-	MinHeight  int
-	Offscreen  bool
+	// MaxHeight caps a ContentHeight view, 0 for none. With Sizing ContentHeight it is also the
+	// cap of the Controller's content sizing, a given Controller's included, and a new value
+	// takes effect at the next build.
+	MaxHeight int
+	MinHeight int
+	Offscreen bool
 
 	// PassKeys are the keys the WebView does not forward to the page while it has the keyboard. It
 	// leaves them unhandled, so they reach the focus targets above it, as Escape reaches a dialog.
@@ -49,18 +51,19 @@ func (w WebView) CreateState() core.State {
 type webViewState struct {
 	core.StateBase
 
-	ctrl       *Controller
-	owned      bool
-	img        *paint.Image
-	imgLogW    float32
-	imgLogH    float32
-	started    bool
-	width      int
-	height     int
+	ctrl          *Controller
+	owned         bool
+	img           *paint.Image
+	imgLogW       float32
+	imgLogH       float32
+	started       bool
+	width         int
+	height        int
 	held          bool
 	scale         float32
 	offscreen     bool
 	contentHeight int
+	post          func(func())
 }
 
 func (s *webViewState) InitState() {
@@ -97,45 +100,38 @@ func (s *webViewState) InitState() {
 		_ = s.ctrl.LoadURL(w.URL)
 	}
 
+	// Frames, events and heights reach the UI goroutine through the State's Poster, which drops
+	// them once the WebView has left the tree and delivers them under gowakutest as well.
+	s.post = s.Poster()
 	s.ctrl.OnFrame(func(im *image.RGBA) {
 		pimg := paint.NewImage(im)
 		sc := s.ctrl.FrameScale()
 		lw := float32(im.Rect.Dx()) / sc
 		lh := float32(im.Rect.Dy()) / sc
-		gowaku.Post(func() {
-			if s.Mounted() {
-				s.SetState(func() {
-					s.img = pimg
-					s.imgLogW = lw
-					s.imgLogH = lh
-				})
-			}
+		s.post(func() {
+			s.SetState(func() {
+				s.img = pimg
+				s.imgLogW = lw
+				s.imgLogH = lh
+			})
 		})
 	})
 	if w.OnEvent != nil {
 		onEvent := w.OnEvent
 		s.ctrl.OnEvent(func(ev Event) {
-			gowaku.Post(func() {
-				if s.Mounted() {
-					onEvent(ev)
-				}
-			})
+			s.post(func() { onEvent(ev) })
 		})
 	}
 	s.ctrl.setOnContentSize(func(_ ContentMetrics, effH int) {
 		if effH <= 0 {
 			return
 		}
-		onCH := s.Widget().(WebView).OnContentHeight
-		gowaku.Post(func() {
-			if !s.Mounted() {
-				return
-			}
+		s.post(func() {
 			if s.contentHeight != effH {
 				s.SetState(func() {
 					s.contentHeight = effH
 				})
-				if onCH != nil {
+				if onCH := s.Widget().(WebView).OnContentHeight; onCH != nil {
 					onCH(effH)
 				}
 			}
@@ -172,11 +168,7 @@ func (s *webViewState) ensureSize(w, h int, scale float32) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if err := ctrl.Start(ctx, w, h, scale); err != nil && onErr != nil {
-				gowaku.Post(func() {
-					if s.Mounted() {
-						onErr(err)
-					}
-				})
+				s.post(func() { onErr(err) })
 			}
 		}()
 		return
@@ -205,6 +197,11 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 	if wv.Offscreen != s.offscreen {
 		s.offscreen = wv.Offscreen
 		_ = s.ctrl.SetHidden(wv.Offscreen)
+	}
+	if wv.Sizing == ContentHeight {
+		// A content-sized view takes its MaxHeight to its controller, so a new cap resizes the
+		// browser viewport rather than clipping it.
+		_ = s.ctrl.SetMaxHeight(wv.MaxHeight)
 	}
 
 	return basic.LayoutBuilder{
