@@ -94,6 +94,10 @@ func FSProvider(fsys fs.FS) ResourceProvider {
 
 // MapProvider serves in-memory resources keyed by relative path (e.g. "index.html", "assets/style.css").
 func MapProvider(files map[string]ResourceResponse) ResourceProvider {
+	norm := make(map[string]ResourceResponse, len(files))
+	for k, v := range files {
+		norm[strings.TrimPrefix(path.Clean("/"+k), "/")] = v
+	}
 	return ResourceProviderFunc(func(ctx context.Context, relPath string) (*ResourceResponse, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -102,7 +106,7 @@ func MapProvider(files map[string]ResourceResponse) ResourceProvider {
 		if clean == "" {
 			clean = "index.html"
 		}
-		res, ok := files[clean]
+		res, ok := norm[clean]
 		if !ok {
 			return &ResourceResponse{StatusCode: http.StatusNotFound, MIMEType: "text/plain", Body: []byte("not found")}, nil
 		}

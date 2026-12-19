@@ -29,7 +29,7 @@ func TestPhase7MessagingOptInAndIndependence(t *testing.T) {
 	defer cancel()
 
 	prov := webview.MapProvider(map[string]webview.ResourceResponse{
-		"/index.html": {
+		"index.html": {
 			MIMEType: "text/html; charset=utf-8",
 			Body: []byte(`<!doctype html><html><body style="margin:0"><div style="height:150px">Sizing only</div><script>
 window.addEventListener('load', function() {
@@ -150,8 +150,8 @@ else {
 </script></body></html>`
 
 	prov := webview.MapProvider(map[string]webview.ResourceResponse{
-		"/chart.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(chartHTML)},
-		"/other.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(otherHTML)},
+		"chart.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(chartHTML)},
+		"other.html": {MIMEType: "text/html; charset=utf-8", Body: []byte(otherHTML)},
 	})
 
 	ctrl := webview.NewController(
