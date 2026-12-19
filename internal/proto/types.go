@@ -118,6 +118,9 @@ type Init struct {
 	AllowDownloads   bool
 	AllowedOrigins   string
 	ContentSizing    bool
+	AllowMessaging   bool
+	MaxMessageBytes  uint32
+	MessagingOrigin  string
 }
 
 type LoadURL struct {
@@ -195,6 +198,13 @@ type ResourceResponse struct {
 	Body       []byte
 }
 
+type HostAppMessage struct {
+	NavGen  uint32
+	Origin  string
+	Channel string
+	Payload []byte
+}
+
 // HostMessage is a oneof envelope sent from the Go host to the native helper.
 type HostMessage struct {
 	Init             *Init
@@ -212,6 +222,7 @@ type HostMessage struct {
 	Clipboard        *ClipboardEvent
 	IME              *IMEEvent
 	ResourceResponse *ResourceResponse
+	AppMessage       *HostAppMessage
 }
 
 type Hello struct {
@@ -272,6 +283,13 @@ type ContentSizeEvent struct {
 	Width         uint32
 }
 
+type PageAppMessage struct {
+	NavGen  uint32
+	Origin  string
+	Channel string
+	Payload []byte
+}
+
 // HelperMessage is a oneof envelope sent from the native helper to the Go host.
 type HelperMessage struct {
 	Hello           *Hello
@@ -286,4 +304,5 @@ type HelperMessage struct {
 	ResourceRequest *ResourceRequest
 	ResourceCancel  *ResourceCancel
 	ContentSize     *ContentSizeEvent
+	AppMessage      *PageAppMessage
 }

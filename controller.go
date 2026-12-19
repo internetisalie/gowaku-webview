@@ -2,6 +2,8 @@ package webview
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"image"
 	"io"
 	"net/url"
@@ -101,6 +103,8 @@ type controllerConfig struct {
 	contentSizing bool
 	maxHeight     int
 	minHeight     int
+	messagingOn   bool
+	messagingCfg  MessagingConfig
 	stderr        io.Writer
 }
 
@@ -154,6 +158,15 @@ func WithMinHeight(minHeight int) Option {
 	return func(c *controllerConfig) { c.minHeight = minHeight }
 }
 
+// WithMessaging opts in to structured asynchronous JS <-> Go messaging for the authorized origin.
+// Independent of internal content-sizing messages; disabled by default.
+func WithMessaging(cfg MessagingConfig) Option {
+	return func(c *controllerConfig) {
+		c.messagingOn = true
+		c.messagingCfg = cfg
+	}
+}
+
 // WithStderr redirects helper stderr diagnostics.
 func WithStderr(w io.Writer) Option {
 	return func(c *controllerConfig) { c.stderr = w }
@@ -183,6 +196,13 @@ type Controller struct {
 	contentMetrics ContentMetrics
 	effectiveH     int
 	loopGuard      resizeLoopGuard
+	msgOrigin      string
+	msgMaxBytes    int
+	authDocGen     uint32
+	authLocked     bool
+	msgNavCtx      context.Context
+	msgNavCancel   context.CancelFunc
+	msgHandlers    map[string]MessageHandler
 	frame          *image.RGBA
 	frameScale     float32
 	onFrame        func(*image.RGBA)
@@ -202,10 +222,21 @@ func NewController(opts ...Option) *Controller {
 	if cfg.resources != nil {
 		origin = newEphemeralOrigin()
 	}
+	msgOrigin := cfg.messagingCfg.Origin
+	if msgOrigin == "" {
+		msgOrigin = origin
+	}
+	msgMax := cfg.messagingCfg.MaxBytes
+	if msgMax <= 0 {
+		msgMax = DefaultMaxMessageBytes
+	}
 	return &Controller{
-		cfg:    cfg,
-		origin: origin,
-		scale:  cfg.scale,
+		cfg:         cfg,
+		origin:      origin,
+		scale:       cfg.scale,
+		msgOrigin:   msgOrigin,
+		msgMaxBytes: msgMax,
+		msgHandlers: map[string]MessageHandler{},
 	}
 }
 
@@ -273,6 +304,9 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 		AllowDownloads:   c.cfg.policy.AllowDownloads,
 		AllowedOrigins:   strings.Join(c.cfg.policy.AllowedOrigins, "\n"),
 		ContentSizing:    c.cfg.contentSizing,
+		AllowMessaging:   c.cfg.messagingOn && c.msgOrigin != "",
+		MaxMessageBytes:  uint32(c.msgMaxBytes),
+		MessagingOrigin:  c.msgOrigin,
 		Stderr:           c.cfg.stderr,
 		OnFrame:          c.handleFrame,
 		OnEvent:          c.handleEvent,
@@ -396,6 +430,22 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 	case msg.Navigated != nil:
 		c.url = msg.Navigated.URL
 		ev = Event{Kind: EventNavigated, URL: msg.Navigated.URL}
+		if c.cfg.messagingOn && msg.Navigated.URL != "about:blank" {
+			if c.msgNavCancel != nil {
+				c.msgNavCancel()
+				c.msgNavCancel = nil
+				c.msgNavCtx = nil
+			}
+			navOrigin := normalizeOrigin(msg.Navigated.URL)
+			if !c.authLocked && c.msgOrigin != "" && navOrigin == c.msgOrigin && msg.Navigated.NavGen != 0 {
+				c.authDocGen = msg.Navigated.NavGen
+				c.authLocked = true
+				c.msgNavCtx, c.msgNavCancel = context.WithCancel(context.Background())
+			} else {
+				// Any subsequent navigation in the same view invalidates the previous document's authorization.
+				c.authDocGen = 0
+			}
+		}
 	case msg.LoadError != nil:
 		ev = Event{
 			Kind: EventLoadError,
@@ -459,6 +509,30 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 			}
 			return
 		}
+	case msg.AppMessage != nil:
+		am := msg.AppMessage
+		if c.cfg.messagingOn &&
+			c.msgOrigin != "" &&
+			c.authDocGen != 0 &&
+			am.NavGen == c.authDocGen &&
+			am.Origin == c.msgOrigin &&
+			len(am.Payload) <= c.msgMaxBytes {
+			handler := c.msgHandlers[am.Channel]
+			navCtx := c.msgNavCtx
+			c.mu.Unlock()
+			if handler != nil && navCtx != nil {
+				m := Message{
+					Channel: am.Channel,
+					Origin:  am.Origin,
+					DocGen:  am.NavGen,
+					Payload: append(json.RawMessage(nil), am.Payload...),
+				}
+				go handler(navCtx, m)
+			}
+			return
+		}
+		c.mu.Unlock()
+		return
 	}
 	fn := c.onEvent
 	c.mu.Unlock()
@@ -784,6 +858,61 @@ func (c *Controller) setOnContentSize(fn func(ContentMetrics, int)) {
 	c.mu.Unlock()
 }
 
+// HandleMessage registers an explicit asynchronous handler for incoming messages on channel.
+// Passing nil removes the handler.
+func (c *Controller) HandleMessage(channel string, fn MessageHandler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fn == nil {
+		delete(c.msgHandlers, channel)
+		return
+	}
+	c.msgHandlers[channel] = fn
+}
+
+// AuthorizeNextDocument allows the next navigated document matching the configured messaging
+// origin to bind messaging authorization (canceling any in-flight handlers from prior documents).
+func (c *Controller) AuthorizeNextDocument() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.msgNavCancel != nil {
+		c.msgNavCancel()
+		c.msgNavCancel = nil
+		c.msgNavCtx = nil
+	}
+	c.authDocGen = 0
+	c.authLocked = false
+}
+
+// PostMessage sends a structured JSON message from Go to the currently authorized document.
+func (c *Controller) PostMessage(channel string, data any) error {
+	if err := validateChannel(channel); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("webview: marshal message: %w", err)
+	}
+	c.mu.Lock()
+	enabled := c.cfg.messagingOn
+	maxBytes := c.msgMaxBytes
+	authGen := c.authDocGen
+	authOrigin := c.msgOrigin
+	sess := c.session
+	c.mu.Unlock()
+
+	if !enabled || authOrigin == "" {
+		return ErrMessagingDisabled
+	}
+	if len(raw) > maxBytes {
+		return fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, len(raw), maxBytes)
+	}
+	if authGen == 0 || sess == nil {
+		return ErrUnauthorizedMessage
+	}
+	return sess.SendAppMessage(authGen, authOrigin, channel, raw)
+}
+
 func (c *Controller) Size() (int, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -795,7 +924,13 @@ func (c *Controller) Close() error {
 	c.closed = true
 	sess := c.session
 	c.session = nil
+	cancel := c.msgNavCancel
+	c.msgNavCancel = nil
+	c.msgNavCtx = nil
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if sess == nil {
 		return nil
 	}

@@ -3,6 +3,7 @@ gowaku.webview.v1.Init.cache_dir type:FT_POINTER
 gowaku.webview.v1.Init.shm_name type:FT_POINTER
 gowaku.webview.v1.Init.app_origin type:FT_POINTER
 gowaku.webview.v1.Init.allowed_origins type:FT_POINTER
+gowaku.webview.v1.Init.messaging_origin type:FT_POINTER
 gowaku.webview.v1.LoadURL.url type:FT_POINTER
 gowaku.webview.v1.LoadHTML.html type:FT_POINTER
 gowaku.webview.v1.LoadHTML.base_url type:FT_POINTER
@@ -18,3 +19,9 @@ gowaku.webview.v1.LoadErrorEvent.failed_url type:FT_POINTER
 gowaku.webview.v1.FatalEvent.message type:FT_POINTER
 gowaku.webview.v1.ResourceRequest.method type:FT_POINTER
 gowaku.webview.v1.ResourceRequest.url type:FT_POINTER
+gowaku.webview.v1.HostAppMessage.origin type:FT_POINTER
+gowaku.webview.v1.HostAppMessage.channel type:FT_POINTER
+gowaku.webview.v1.HostAppMessage.payload type:FT_POINTER
+gowaku.webview.v1.PageAppMessage.origin type:FT_POINTER
+gowaku.webview.v1.PageAppMessage.channel type:FT_POINTER
+gowaku.webview.v1.PageAppMessage.payload type:FT_POINTER

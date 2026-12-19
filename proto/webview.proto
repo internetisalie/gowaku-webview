@@ -77,6 +77,9 @@ message Init {
   bool allow_downloads = 15;
   string allowed_origins = 16;
   bool content_sizing = 17;
+  bool allow_messaging = 18;
+  uint32 max_message_bytes = 19;
+  string messaging_origin = 20;
 }
 
 message LoadURL {
@@ -154,6 +157,13 @@ message ResourceResponse {
   bytes body = 4;
 }
 
+message HostAppMessage {
+  uint32 nav_gen = 1;
+  string origin = 2;
+  string channel = 3;
+  bytes payload = 4;
+}
+
 message HostMessage {
   oneof payload {
     Init init = 1;
@@ -171,6 +181,7 @@ message HostMessage {
     ClipboardEvent clipboard = 13;
     IMEEvent ime = 14;
     ResourceResponse resource_response = 15;
+    HostAppMessage app_message = 16;
   }
 }
 
@@ -232,6 +243,13 @@ message ContentSizeEvent {
   uint32 width = 5;
 }
 
+message PageAppMessage {
+  uint32 nav_gen = 1;
+  string origin = 2;
+  string channel = 3;
+  bytes payload = 4;
+}
+
 message HelperMessage {
   oneof payload {
     Hello hello = 1;
@@ -246,5 +264,6 @@ message HelperMessage {
     ResourceRequest resource_request = 10;
     ResourceCancel resource_cancel = 11;
     ContentSizeEvent content_size = 12;
+    PageAppMessage app_message = 13;
   }
 }

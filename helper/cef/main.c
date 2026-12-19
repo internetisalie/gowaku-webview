@@ -125,6 +125,13 @@ struct session_s {
     int allow_downloads;
     int content_sizing;
     char sizing_prefix[32];
+    int allow_messaging;
+    uint32_t max_message_bytes;
+    char *messaging_origin;
+    char msg_token[20];
+    char msg_prefix[32];
+    uint32_t doc_gen;
+    char *current_origin;
 
     uint32_t size_gen;
     uint32_t nav_gen;
@@ -928,29 +935,121 @@ static int CEF_CALLBACK display_on_console_message(
     (void)line;
     display_wrap_t *w = (display_wrap_t *)self;
     session_t *s = w->sess;
-    if (!s->content_sizing || !s->ready || s->closing || !message || !s->sizing_prefix[0]) {
+    if (!s->ready || s->closing || !message) {
+        return 0;
+    }
+    if (!s->content_sizing && !s->allow_messaging) {
         return 0;
     }
     char *u8 = utf8_from_cef_str(message);
     if (!u8) return 0;
-    size_t plen = strlen(s->sizing_prefix);
-    if (strncmp(u8, s->sizing_prefix, plen) == 0) {
-        unsigned int ch = 0, sh = 0, clh = 0, st = 0, vw = 0;
-        if (sscanf(u8 + plen, "%u:%u:%u:%u:%u", &ch, &sh, &clh, &st, &vw) == 5) {
-            gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
-            msg.which_payload = gowaku_webview_v1_HelperMessage_content_size_tag;
-            msg.payload.content_size.content_height = ch;
-            msg.payload.content_size.scroll_height = sh;
-            msg.payload.content_size.client_height = clh;
-            msg.payload.content_size.scroll_top = st;
-            msg.payload.content_size.width = vw;
-            (void)send_helper_msg(s, &msg);
+    if (s->content_sizing && s->sizing_prefix[0]) {
+        size_t plen = strlen(s->sizing_prefix);
+        if (strncmp(u8, s->sizing_prefix, plen) == 0) {
+            unsigned int ch = 0, sh = 0, clh = 0, st = 0, vw = 0;
+            if (sscanf(u8 + plen, "%u:%u:%u:%u:%u", &ch, &sh, &clh, &st, &vw) == 5) {
+                gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+                msg.which_payload = gowaku_webview_v1_HelperMessage_content_size_tag;
+                msg.payload.content_size.content_height = ch;
+                msg.payload.content_size.scroll_height = sh;
+                msg.payload.content_size.client_height = clh;
+                msg.payload.content_size.scroll_top = st;
+                msg.payload.content_size.width = vw;
+                (void)send_helper_msg(s, &msg);
+            }
+            free(u8);
+            return 1; /* suppress internal channel message from console/stderr */
         }
-        free(u8);
-        return 1; /* suppress internal channel message from console/stderr */
+    }
+    if (s->allow_messaging && s->msg_prefix[0]) {
+        size_t mplen = strlen(s->msg_prefix);
+        if (strncmp(u8, s->msg_prefix, mplen) == 0) {
+            if (s->messaging_origin && s->current_origin &&
+                strcmp(s->current_origin, s->messaging_origin) == 0) {
+                const char *rest = u8 + mplen;
+                const char *sep = strchr(rest, ':');
+                if (sep && sep > rest) {
+                    size_t ch_len = (size_t)(sep - rest);
+                    const char *payload = sep + 1;
+                    size_t pay_len = strlen(payload);
+                    if (pay_len <= s->max_message_bytes && ch_len < 256) {
+                        char *ch_str = strndup(rest, ch_len);
+                        pb_bytes_array_t *pbytes = (pb_bytes_array_t *)malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(pay_len));
+                        if (ch_str && pbytes) {
+                            pbytes->size = (pb_size_t)pay_len;
+                            if (pay_len > 0) memcpy(pbytes->bytes, payload, pay_len);
+                            gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+                            msg.which_payload = gowaku_webview_v1_HelperMessage_app_message_tag;
+                            msg.payload.app_message.nav_gen = s->doc_gen;
+                            msg.payload.app_message.origin = s->current_origin;
+                            msg.payload.app_message.channel = ch_str;
+                            msg.payload.app_message.payload = pbytes;
+                            (void)send_helper_msg(s, &msg);
+                        }
+                        free(ch_str);
+                        free(pbytes);
+                    }
+                }
+            }
+            free(u8);
+            return 1; /* suppress app bridge message from console/stderr */
+        }
     }
     free(u8);
     return 0;
+}
+
+static char *extract_origin_alloc(const char *url) {
+    if (!url) return strdup("");
+    const char *p = NULL;
+    if (strncmp(url, "https://", 8) == 0) p = url + 8;
+    else if (strncmp(url, "http://", 7) == 0) p = url + 7;
+    else return strdup("");
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t)(slash - url) : strlen(url);
+    return strndup(url, len);
+}
+
+static void inject_messaging_bridge(session_t *s, cef_frame_t *frame) {
+    if (!s->allow_messaging || !frame || !s->msg_prefix[0] || !s->msg_token[0]) return;
+    static const char *tmpl =
+        "(function(){"
+        "if(window.gowaku)return;"
+        "const emit=console.debug.bind(console);"
+        "const pfx='%s';"
+        "const maxBytes=%u;"
+        "const listeners=Object.create(null);"
+        "function dispatch(ch,payload){"
+        "const arr=listeners[ch];if(!arr)return;"
+        "for(let i=0;i<arr.length;i++){try{arr[i](payload);}catch(e){}}"
+        "}"
+        "Object.defineProperty(window,'__gwvDispatch_%s',{value:dispatch,enumerable:false,configurable:false,writable:false});"
+        "const api=Object.freeze({"
+        "postMessage:function(channel,data){"
+        "if(typeof channel!=='string'||!channel||channel.indexOf(':')>=0){throw new Error('invalid channel');}"
+        "const json=JSON.stringify(data===undefined?null:data);"
+        "if(json.length>maxBytes){throw new Error('message exceeds max size');}"
+        "emit(pfx+channel+':'+json);"
+        "},"
+        "onMessage:function(channel,fn){"
+        "if(typeof channel!=='string'||typeof fn!=='function')return function(){};"
+        "if(!listeners[channel])listeners[channel]=[];"
+        "listeners[channel].push(fn);"
+        "return function(){const a=listeners[channel];if(!a)return;const i=a.indexOf(fn);if(i>=0)a.splice(i,1);};"
+        "}"
+        "});"
+        "Object.defineProperty(window,'gowaku',{value:api,enumerable:true,configurable:false,writable:false});"
+        "window.dispatchEvent(new Event('gowaku:ready'));"
+        "})();";
+    char js[2048];
+    int n = snprintf(js, sizeof(js), tmpl, s->msg_prefix, (unsigned int)s->max_message_bytes, s->msg_token);
+    if (n <= 0 || (size_t)n >= sizeof(js)) return;
+    cef_string_t code = {0}, script_url = {0};
+    cef_str_from_utf8(js, &code);
+    cef_str_from_utf8("gwv://internal/messaging", &script_url);
+    frame->execute_java_script(frame, &code, &script_url, 0);
+    cef_string_clear(&code);
+    cef_string_clear(&script_url);
 }
 
 static void inject_sizing_observer(session_t *s, cef_frame_t *frame) {
@@ -1037,13 +1136,25 @@ static void CEF_CALLBACK load_on_end(
     char *u8 = utf8_from_cef_str(url_str);
     if (url_str) cef_string_userfree_free(url_str);
     if (!u8) return;
+    int is_blank = (strcmp(u8, "about:blank") == 0);
+    if (!is_blank) {
+        w->sess->doc_gen++;
+        free(w->sess->current_origin);
+        w->sess->current_origin = extract_origin_alloc(u8);
+    }
     gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
     msg.which_payload = gowaku_webview_v1_HelperMessage_navigated_tag;
-    msg.payload.navigated.nav_gen = w->sess->nav_gen;
+    msg.payload.navigated.nav_gen = is_blank ? w->sess->nav_gen : w->sess->doc_gen;
     msg.payload.navigated.url = u8;
     (void)send_helper_msg(w->sess, &msg);
-    if (w->sess->content_sizing && strcmp(u8, "about:blank") != 0) {
-        inject_sizing_observer(w->sess, frame);
+    if (!is_blank) {
+        if (w->sess->content_sizing) {
+            inject_sizing_observer(w->sess, frame);
+        }
+        if (w->sess->allow_messaging && w->sess->messaging_origin && w->sess->current_origin &&
+            strcmp(w->sess->current_origin, w->sess->messaging_origin) == 0) {
+            inject_messaging_bridge(w->sess, frame);
+        }
     }
     free(u8);
 }
@@ -1328,6 +1439,46 @@ static void handle_host_message(session_t *s, const gowaku_webview_v1_HostMessag
         }
         break;
     }
+    case gowaku_webview_v1_HostMessage_app_message_tag: {
+        const gowaku_webview_v1_HostAppMessage *am = &msg->payload.app_message;
+        if (!s->allow_messaging || !s->browser || !s->current_origin || !s->messaging_origin) break;
+        if (strcmp(s->current_origin, s->messaging_origin) != 0) break;
+        if (am->origin && am->origin[0] != '\0' && strcmp(am->origin, s->current_origin) != 0) break;
+        if (am->nav_gen != 0 && am->nav_gen != s->doc_gen) break;
+        if (!am->channel || !am->channel[0]) break;
+        size_t pay_len = am->payload ? (size_t)am->payload->size : 0;
+        if (pay_len > s->max_message_bytes) break;
+        char *ch_b64 = base64_encode((const uint8_t *)am->channel, strlen(am->channel));
+        char *pay_b64 = pay_len > 0
+            ? base64_encode(am->payload->bytes, pay_len)
+            : base64_encode((const uint8_t *)"null", 4);
+        if (ch_b64 && pay_b64) {
+            size_t js_cap = strlen(ch_b64) + strlen(pay_b64) + 256;
+            char *js = (char *)malloc(js_cap);
+            if (js) {
+                snprintf(js, js_cap,
+                    "(function(){const fn=window['__gwvDispatch_%s'];if(!fn)return;"
+                    "const d=new TextDecoder();"
+                    "const b=Uint8Array.from(atob('%s'),c=>c.charCodeAt(0));"
+                    "fn(atob('%s'),JSON.parse(d.decode(b)));})();",
+                    s->msg_token, pay_b64, ch_b64);
+                cef_frame_t *frame = s->browser->get_main_frame(s->browser);
+                if (frame) {
+                    cef_string_t code = {0}, script_url = {0};
+                    cef_str_from_utf8(js, &code);
+                    cef_str_from_utf8("gwv://internal/messaging-dispatch", &script_url);
+                    frame->execute_java_script(frame, &code, &script_url, 0);
+                    cef_string_clear(&code);
+                    cef_string_clear(&script_url);
+                    frame->base.release(&frame->base);
+                }
+                free(js);
+            }
+        }
+        free(ch_b64);
+        free(pay_b64);
+        break;
+    }
     default:
         break;
     }
@@ -1445,6 +1596,28 @@ int main(int argc, char **argv) {
         snprintf(s->sizing_prefix, sizeof(s->sizing_prefix),
                  "__gwv_sz_%02x%02x%02x%02x%02x%02x%02x%02x:",
                  rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+    }
+    s->allow_messaging = init_msg.payload.init.allow_messaging ? 1 : 0;
+    s->max_message_bytes = init_msg.payload.init.max_message_bytes > 0
+        ? init_msg.payload.init.max_message_bytes
+        : 65536u;
+    if (init_msg.payload.init.messaging_origin && init_msg.payload.init.messaging_origin[0] != '\0') {
+        s->messaging_origin = strdup(init_msg.payload.init.messaging_origin);
+    } else if (init_msg.payload.init.app_origin && init_msg.payload.init.app_origin[0] != '\0') {
+        s->messaging_origin = strdup(init_msg.payload.init.app_origin);
+    }
+    if (s->allow_messaging) {
+        uint8_t mrnd[8] = {0};
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            ssize_t got = read(rfd, mrnd, sizeof(mrnd));
+            (void)got;
+            close(rfd);
+        }
+        snprintf(s->msg_token, sizeof(s->msg_token),
+                 "%02x%02x%02x%02x%02x%02x%02x%02x",
+                 mrnd[0], mrnd[1], mrnd[2], mrnd[3], mrnd[4], mrnd[5], mrnd[6], mrnd[7]);
+        snprintf(s->msg_prefix, sizeof(s->msg_prefix), "__gwv_msg_%s:", s->msg_token);
     }
     if (init_msg.payload.init.app_origin && init_msg.payload.init.app_origin[0] != '\0') {
         s->app_origin = strdup(init_msg.payload.init.app_origin);

@@ -54,6 +54,9 @@ type Config struct {
 	AllowDownloads   bool
 	AllowedOrigins   string
 	ContentSizing    bool
+	AllowMessaging   bool
+	MaxMessageBytes  uint32
+	MessagingOrigin  string
 	Stderr           io.Writer
 	OnFrame          func(img *image.RGBA, width, height int, scale float32)
 	OnEvent          func(msg proto.HelperMessage)
@@ -368,6 +371,9 @@ func (s *Session) handshake(
 			AllowDownloads:   cfg.AllowDownloads,
 			AllowedOrigins:   cfg.AllowedOrigins,
 			ContentSizing:    cfg.ContentSizing,
+			AllowMessaging:   cfg.AllowMessaging,
+			MaxMessageBytes:  cfg.MaxMessageBytes,
+			MessagingOrigin:  cfg.MessagingOrigin,
 		},
 	}
 	if err := s.send(&initMsg); err != nil {
@@ -675,6 +681,17 @@ func (s *Session) Close() error {
 		}
 	})
 	return s.closeErr
+}
+
+func (s *Session) SendAppMessage(navGen uint32, origin, channel string, payload []byte) error {
+	return s.send(&proto.HostMessage{
+		AppMessage: &proto.HostAppMessage{
+			NavGen:  navGen,
+			Origin:  origin,
+			Channel: channel,
+			Payload: payload,
+		},
+	})
 }
 
 func (s *Session) killAndWait() error {

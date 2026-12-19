@@ -66,6 +66,15 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if msg.Init.ContentSizing {
 			sub.AppendBool(17, true)
 		}
+		if msg.Init.AllowMessaging {
+			sub.AppendBool(18, true)
+		}
+		if msg.Init.MaxMessageBytes != 0 {
+			sub.AppendUint32(19, msg.Init.MaxMessageBytes)
+		}
+		if msg.Init.MessagingOrigin != "" {
+			sub.AppendString(20, msg.Init.MessagingOrigin)
+		}
 	case msg.LoadURL != nil:
 		sub := mm.AppendMessage(2)
 		if msg.LoadURL.NavGen != 0 {
@@ -196,6 +205,20 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if len(msg.ResourceResponse.Body) > 0 {
 			sub.AppendBytes(4, msg.ResourceResponse.Body)
 		}
+	case msg.AppMessage != nil:
+		sub := mm.AppendMessage(16)
+		if msg.AppMessage.NavGen != 0 {
+			sub.AppendUint32(1, msg.AppMessage.NavGen)
+		}
+		if msg.AppMessage.Origin != "" {
+			sub.AppendString(2, msg.AppMessage.Origin)
+		}
+		if msg.AppMessage.Channel != "" {
+			sub.AppendString(3, msg.AppMessage.Channel)
+		}
+		if len(msg.AppMessage.Payload) > 0 {
+			sub.AppendBytes(4, msg.AppMessage.Payload)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -301,6 +324,20 @@ func MarshalHelper(dst []byte, msg *HelperMessage) []byte {
 		if msg.ContentSize.Width != 0 {
 			sub.AppendUint32(5, msg.ContentSize.Width)
 		}
+	case msg.AppMessage != nil:
+		sub := mm.AppendMessage(13)
+		if msg.AppMessage.NavGen != 0 {
+			sub.AppendUint32(1, msg.AppMessage.NavGen)
+		}
+		if msg.AppMessage.Origin != "" {
+			sub.AppendString(2, msg.AppMessage.Origin)
+		}
+		if msg.AppMessage.Channel != "" {
+			sub.AppendString(3, msg.AppMessage.Channel)
+		}
+		if len(msg.AppMessage.Payload) > 0 {
+			sub.AppendBytes(4, msg.AppMessage.Payload)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -384,6 +421,12 @@ func UnmarshalHelper(src []byte, out *HelperMessage) error {
 				return err
 			}
 			out.ContentSize = cs
+		case 13:
+			am := &PageAppMessage{}
+			if err := unmarshalPageAppMessage(data, am); err != nil {
+				return err
+			}
+			out.AppMessage = am
 		}
 	}
 	return nil
@@ -710,6 +753,18 @@ func unmarshalInit(src []byte, out *Init) error {
 		case 17:
 			if v, ok := fc.Bool(); ok {
 				out.ContentSizing = v
+			}
+		case 18:
+			if v, ok := fc.Bool(); ok {
+				out.AllowMessaging = v
+			}
+		case 19:
+			if v, ok := fc.Uint32(); ok {
+				out.MaxMessageBytes = v
+			}
+		case 20:
+			if v, ok := fc.String(); ok {
+				out.MessagingOrigin = string([]byte(v))
 			}
 		}
 	}
@@ -1117,6 +1172,36 @@ func unmarshalContentSize(src []byte, out *ContentSizeEvent) error {
 		case 5:
 			if v, ok := fc.Uint32(); ok {
 				out.Width = v
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalPageAppMessage(src []byte, out *PageAppMessage) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		switch fc.FieldNum {
+		case 1:
+			if v, ok := fc.Uint32(); ok {
+				out.NavGen = v
+			}
+		case 2:
+			if v, ok := fc.String(); ok {
+				out.Origin = string([]byte(v))
+			}
+		case 3:
+			if v, ok := fc.String(); ok {
+				out.Channel = string([]byte(v))
+			}
+		case 4:
+			if v, ok := fc.Bytes(); ok {
+				out.Payload = append([]byte(nil), v...)
 			}
 		}
 	}
