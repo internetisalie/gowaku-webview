@@ -7,6 +7,7 @@ Reusable offscreen Chromium (CEF) WebView add-on for [Gowaku](https://github.com
 - **Go host (`github.com/internetisalie/gowaku-webview`):** pure Go (`CGO_ENABLED=0`), encodes/decodes the versioned Protobuf v1 control protocol using `github.com/VictoriaMetrics/easyproto`, and reads raw BGRA frames on a dedicated binary pipe (`fd 3`).
 - **Native helper (`helper/cef/main.c`):** links against the pinned prebuilt CEF C API and `nanopb` (`-DPB_ENABLE_MALLOC`). One helper process per session.
 - **Protocol spec:** [docs/protocol.md](docs/protocol.md) and [proto/webview.proto](proto/webview.proto).
+- **Keyboard:** a focused `WebView` forwards the keys it maps to the page; the keys in `WebView.PassKeys` (nil by default) it leaves unhandled, so they reach the focus targets above it, as Escape reaches a dialog.
 - **Harness (`examples/two-views/`):** standalone Gowaku module consuming `github.com/internetisalie/gowaku-webview` to exercise two independent, resizable views and clean shutdown.
 
 ## Build and verify (Linux amd64)

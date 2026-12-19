@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/bankai-tensei/gowaku"
@@ -31,6 +32,10 @@ type WebView struct {
 	MaxHeight  int
 	MinHeight  int
 	Offscreen  bool
+
+	// PassKeys are the keys the WebView does not forward to the page while it has the keyboard. It
+	// leaves them unhandled, so they reach the focus targets above it, as Escape reaches a dialog.
+	PassKeys []input.KeyCode
 
 	OnError         func(error)
 	OnEvent         func(Event)
@@ -296,20 +301,36 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 
 			return focusTarget{
 				ctrl:  s.ctrl,
+				pass:  wv.PassKeys,
 				child: listener,
 			}
 		},
 	}
 }
 
+// pageInput is what the WebView's focus sends to the page: a *Controller.
+type pageInput interface {
+	SendKey(kind proto.KeyKind, keyCode int, modifiers uint32) error
+	SendText(text string) error
+	SendFocus(focused bool) error
+	IMESetComposition(text string) error
+	IMECancel() error
+	Copy() error
+	Cut() error
+	Paste() error
+	SelectAll() error
+}
+
 type focusTarget struct {
-	ctrl  *Controller
+	ctrl  pageInput
+	pass  []input.KeyCode
 	child core.Widget
 }
 
 type focusRender struct {
 	layout.RenderFocus
-	ctrl *Controller
+	ctrl pageInput
+	pass []input.KeyCode
 }
 
 func (r *focusRender) HandleText(t string) {
@@ -332,7 +353,7 @@ func (r *focusRender) HandleComposition(c *input.Composition) {
 func (f focusTarget) Key() core.Key            { return nil }
 func (f focusTarget) ChildWidget() core.Widget { return f.child }
 func (f focusTarget) CreateRenderObject() core.RenderObject {
-	fr := &focusRender{ctrl: f.ctrl}
+	fr := &focusRender{ctrl: f.ctrl, pass: f.pass}
 	fr.RenderFocus = layout.RenderFocus{
 		Enabled: true,
 		OnFocusChange: func(on bool) {
@@ -341,19 +362,19 @@ func (f focusTarget) CreateRenderObject() core.RenderObject {
 			}
 		},
 		OnKey: func(e *core.KeyEvent) bool {
-			return handleFocusKey(fr.ctrl, e)
+			return handleFocusKey(fr.ctrl, fr.pass, e)
 		},
 	}
 	return fr
 }
 func (f focusTarget) UpdateRenderObject(ro core.RenderObject) {
 	if fr, ok := ro.(*focusRender); ok {
-		fr.ctrl = f.ctrl
+		fr.ctrl, fr.pass = f.ctrl, f.pass
 	}
 }
 
-func handleFocusKey(ctrl *Controller, e *core.KeyEvent) bool {
-	if ctrl == nil || e == nil {
+func handleFocusKey(ctrl pageInput, pass []input.KeyCode, e *core.KeyEvent) bool {
+	if ctrl == nil || e == nil || slices.Contains(pass, e.Key) {
 		return false
 	}
 	// Let Tab traverse native Gowaku focus unless Ctrl/Alt is held.
