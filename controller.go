@@ -437,7 +437,7 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 					c.mu.Lock()
 					c.height = uint32(targetH)
 					c.mu.Unlock()
-					_ = sess.Resize(uint32(w), uint32(targetH), sc)
+					_, _ = sess.Resize(uint32(w), uint32(targetH), sc)
 				}
 				if onCS != nil {
 					onCS(m, targetH)
