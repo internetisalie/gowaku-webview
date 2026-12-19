@@ -123,6 +123,8 @@ struct session_s {
     int allow_local_files;
     int allow_popups;
     int allow_downloads;
+    int content_sizing;
+    char sizing_prefix[32];
 
     uint32_t size_gen;
     uint32_t nav_gen;
@@ -497,6 +499,14 @@ static void CEF_CALLBACK res_get_headers(
             response->set_charset(response, &cstr);
             cef_string_clear(&cstr);
         }
+    }
+    if (rh->sess->content_sizing && !rh->sess->allow_scripts) {
+        cef_string_t hk = {0}, hv = {0};
+        cef_str_from_utf8("Content-Security-Policy", &hk);
+        cef_str_from_utf8("script-src 'none'", &hv);
+        response->set_header_by_name(response, &hk, &hv, 1);
+        cef_string_clear(&hk);
+        cef_string_clear(&hv);
     }
     *response_length = (int64_t)blen;
 }
@@ -904,6 +914,95 @@ static void CEF_CALLBACK display_on_title(cef_display_handler_t *self, cef_brows
     free(u8);
 }
 
+static int CEF_CALLBACK display_on_console_message(
+    cef_display_handler_t *self,
+    cef_browser_t *b,
+    cef_log_severity_t level,
+    const cef_string_t *message,
+    const cef_string_t *source,
+    int line
+) {
+    (void)b;
+    (void)level;
+    (void)source;
+    (void)line;
+    display_wrap_t *w = (display_wrap_t *)self;
+    session_t *s = w->sess;
+    if (!s->content_sizing || !s->ready || s->closing || !message || !s->sizing_prefix[0]) {
+        return 0;
+    }
+    char *u8 = utf8_from_cef_str(message);
+    if (!u8) return 0;
+    size_t plen = strlen(s->sizing_prefix);
+    if (strncmp(u8, s->sizing_prefix, plen) == 0) {
+        unsigned int ch = 0, sh = 0, clh = 0, st = 0, vw = 0;
+        if (sscanf(u8 + plen, "%u:%u:%u:%u:%u", &ch, &sh, &clh, &st, &vw) == 5) {
+            gowaku_webview_v1_HelperMessage msg = gowaku_webview_v1_HelperMessage_init_zero;
+            msg.which_payload = gowaku_webview_v1_HelperMessage_content_size_tag;
+            msg.payload.content_size.content_height = ch;
+            msg.payload.content_size.scroll_height = sh;
+            msg.payload.content_size.client_height = clh;
+            msg.payload.content_size.scroll_top = st;
+            msg.payload.content_size.width = vw;
+            (void)send_helper_msg(s, &msg);
+        }
+        free(u8);
+        return 1; /* suppress internal channel message from console/stderr */
+    }
+    free(u8);
+    return 0;
+}
+
+static void inject_sizing_observer(session_t *s, cef_frame_t *frame) {
+    if (!s->content_sizing || !frame || !s->sizing_prefix[0]) return;
+    static const char *tmpl =
+        "(function(){"
+        "if(!document.documentElement||document.documentElement.dataset.gwvSz==='1')return;"
+        "document.documentElement.dataset.gwvSz='1';"
+        "const emit=console.debug.bind(console);"
+        "const pfx='%s';"
+        "let last='',raf=0;"
+        "function measure(){"
+        "raf=0;"
+        "const b=document.body,d=document.documentElement;"
+        "if(!b||!d)return;"
+        "const cs=getComputedStyle(b);"
+        "const mt=parseFloat(cs.marginTop)||0,mb=parseFloat(cs.marginBottom)||0;"
+        "let ch=Math.ceil(b.getBoundingClientRect().height+mt+mb);"
+        "try{const r=document.createRange();r.selectNodeContents(b);"
+        "const rr=r.getBoundingClientRect();"
+        "if(rr.height>0){const rh=Math.ceil(rr.height+mt+mb);if(rh>ch)ch=rh;}}catch(e){}"
+        "if(ch<1)ch=1;"
+        "const sh=Math.ceil(Math.max(d.scrollHeight,b.scrollHeight,ch));"
+        "const clh=Math.ceil(d.clientHeight||window.innerHeight||0);"
+        "const st=Math.max(0,Math.round(window.scrollY||d.scrollTop||b.scrollTop||0));"
+        "const vw=Math.ceil(window.innerWidth||d.clientWidth||0);"
+        "const m=ch+':'+sh+':'+clh+':'+st+':'+vw;"
+        "if(m!==last){last=m;emit(pfx+m);}"
+        "}"
+        "function sched(){if(!raf)raf=requestAnimationFrame(measure);}"
+        "if(typeof ResizeObserver!=='undefined'&&document.body){new ResizeObserver(sched).observe(document.body);}"
+        "if(typeof MutationObserver!=='undefined'&&document.body){"
+        "new MutationObserver(sched).observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});}"
+        "window.addEventListener('resize',sched,{passive:true});"
+        "window.addEventListener('scroll',sched,{passive:true});"
+        "window.addEventListener('load',sched,true);"
+        "if(document.fonts){"
+        "if(document.fonts.ready)document.fonts.ready.then(sched);"
+        "if(document.fonts.addEventListener)document.fonts.addEventListener('loadingdone',sched);}"
+        "measure();"
+        "})();";
+    char js[2048];
+    int n = snprintf(js, sizeof(js), tmpl, s->sizing_prefix);
+    if (n <= 0 || (size_t)n >= sizeof(js)) return;
+    cef_string_t code = {0}, script_url = {0};
+    cef_str_from_utf8(js, &code);
+    cef_str_from_utf8("gwv://internal/sizing", &script_url);
+    frame->execute_java_script(frame, &code, &script_url, 0);
+    cef_string_clear(&code);
+    cef_string_clear(&script_url);
+}
+
 /* cef_load_handler_t callbacks */
 static void CEF_CALLBACK load_on_state_change(
     cef_load_handler_t *self,
@@ -943,6 +1042,9 @@ static void CEF_CALLBACK load_on_end(
     msg.payload.navigated.nav_gen = w->sess->nav_gen;
     msg.payload.navigated.url = u8;
     (void)send_helper_msg(w->sess, &msg);
+    if (w->sess->content_sizing && strcmp(u8, "about:blank") != 0) {
+        inject_sizing_observer(w->sess, frame);
+    }
     free(u8);
 }
 
@@ -1331,6 +1433,19 @@ int main(int argc, char **argv) {
     s->allow_local_files = init_msg.payload.init.allow_local_files ? 1 : 0;
     s->allow_popups = init_msg.payload.init.allow_popups ? 1 : 0;
     s->allow_downloads = init_msg.payload.init.allow_downloads ? 1 : 0;
+    s->content_sizing = init_msg.payload.init.content_sizing ? 1 : 0;
+    if (s->content_sizing) {
+        uint8_t rnd[8] = {0};
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            ssize_t got = read(rfd, rnd, sizeof(rnd));
+            (void)got;
+            close(rfd);
+        }
+        snprintf(s->sizing_prefix, sizeof(s->sizing_prefix),
+                 "__gwv_sz_%02x%02x%02x%02x%02x%02x%02x%02x:",
+                 rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+    }
     if (init_msg.payload.init.app_origin && init_msg.payload.init.app_origin[0] != '\0') {
         s->app_origin = strdup(init_msg.payload.init.app_origin);
     }
@@ -1414,6 +1529,7 @@ int main(int argc, char **argv) {
     s->display.sess = s;
     s->display.base.on_title_change = display_on_title;
     s->display.base.on_cursor_change = display_on_cursor_change;
+    s->display.base.on_console_message = display_on_console_message;
 
     init_base(&s->load.base.base, sizeof(s->load.base));
     s->load.sess = s;
@@ -1445,7 +1561,7 @@ int main(int argc, char **argv) {
     cef_browser_settings_t bsettings = {
         .size = sizeof(bsettings),
         .windowless_frame_rate = 60,
-        .javascript = s->allow_scripts ? STATE_ENABLED : STATE_DISABLED,
+        .javascript = (s->allow_scripts || s->content_sizing) ? STATE_ENABLED : STATE_DISABLED,
     };
     cef_string_t start_url = {0};
     cef_str_from_utf8("about:blank", &start_url);

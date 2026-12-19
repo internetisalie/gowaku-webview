@@ -117,6 +117,7 @@ type Init struct {
 	AllowPopups      bool
 	AllowDownloads   bool
 	AllowedOrigins   string
+	ContentSizing    bool
 }
 
 type LoadURL struct {
@@ -263,6 +264,14 @@ type ResourceCancel struct {
 	RequestID uint64
 }
 
+type ContentSizeEvent struct {
+	ContentHeight uint32
+	ScrollHeight  uint32
+	ClientHeight  uint32
+	ScrollTop     uint32
+	Width         uint32
+}
+
 // HelperMessage is a oneof envelope sent from the native helper to the Go host.
 type HelperMessage struct {
 	Hello           *Hello
@@ -276,4 +285,5 @@ type HelperMessage struct {
 	Cursor          *CursorEvent
 	ResourceRequest *ResourceRequest
 	ResourceCancel  *ResourceCancel
+	ContentSize     *ContentSizeEvent
 }

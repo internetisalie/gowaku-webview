@@ -63,6 +63,9 @@ func MarshalHost(dst []byte, msg *HostMessage) []byte {
 		if msg.Init.AllowedOrigins != "" {
 			sub.AppendString(16, msg.Init.AllowedOrigins)
 		}
+		if msg.Init.ContentSizing {
+			sub.AppendBool(17, true)
+		}
 	case msg.LoadURL != nil:
 		sub := mm.AppendMessage(2)
 		if msg.LoadURL.NavGen != 0 {
@@ -281,6 +284,23 @@ func MarshalHelper(dst []byte, msg *HelperMessage) []byte {
 		if msg.ResourceCancel.RequestID != 0 {
 			sub.AppendUint64(1, msg.ResourceCancel.RequestID)
 		}
+	case msg.ContentSize != nil:
+		sub := mm.AppendMessage(12)
+		if msg.ContentSize.ContentHeight != 0 {
+			sub.AppendUint32(1, msg.ContentSize.ContentHeight)
+		}
+		if msg.ContentSize.ScrollHeight != 0 {
+			sub.AppendUint32(2, msg.ContentSize.ScrollHeight)
+		}
+		if msg.ContentSize.ClientHeight != 0 {
+			sub.AppendUint32(3, msg.ContentSize.ClientHeight)
+		}
+		if msg.ContentSize.ScrollTop != 0 {
+			sub.AppendUint32(4, msg.ContentSize.ScrollTop)
+		}
+		if msg.ContentSize.Width != 0 {
+			sub.AppendUint32(5, msg.ContentSize.Width)
+		}
 	}
 	return m.Marshal(dst)
 }
@@ -358,6 +378,12 @@ func UnmarshalHelper(src []byte, out *HelperMessage) error {
 				return err
 			}
 			out.ResourceCancel = rc
+		case 12:
+			cs := &ContentSizeEvent{}
+			if err := unmarshalContentSize(data, cs); err != nil {
+				return err
+			}
+			out.ContentSize = cs
 		}
 	}
 	return nil
@@ -680,6 +706,10 @@ func unmarshalInit(src []byte, out *Init) error {
 		case 16:
 			if v, ok := fc.String(); ok {
 				out.AllowedOrigins = string([]byte(v))
+			}
+		case 17:
+			if v, ok := fc.Bool(); ok {
+				out.ContentSizing = v
 			}
 		}
 	}
@@ -1053,6 +1083,40 @@ func unmarshalResourceResponse(src []byte, out *ResourceResponse) error {
 		case 4:
 			if v, ok := fc.Bytes(); ok {
 				out.Body = append([]byte(nil), v...)
+			}
+		}
+	}
+	return nil
+}
+
+func unmarshalContentSize(src []byte, out *ContentSizeEvent) error {
+	var fc easyproto.FieldContext
+	for len(src) > 0 {
+		var err error
+		src, err = fc.NextField(src)
+		if err != nil {
+			return err
+		}
+		switch fc.FieldNum {
+		case 1:
+			if v, ok := fc.Uint32(); ok {
+				out.ContentHeight = v
+			}
+		case 2:
+			if v, ok := fc.Uint32(); ok {
+				out.ScrollHeight = v
+			}
+		case 3:
+			if v, ok := fc.Uint32(); ok {
+				out.ClientHeight = v
+			}
+		case 4:
+			if v, ok := fc.Uint32(); ok {
+				out.ScrollTop = v
+			}
+		case 5:
+			if v, ok := fc.Uint32(); ok {
+				out.Width = v
 			}
 		}
 	}

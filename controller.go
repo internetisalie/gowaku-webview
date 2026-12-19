@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/internetisalie/gowaku-webview/internal/ipc"
 	"github.com/internetisalie/gowaku-webview/internal/proto"
@@ -69,19 +70,21 @@ const (
 	EventFatal
 	EventCursor
 	EventCrashed
+	EventContentSize
 )
 
 // Event is emitted by a Controller when the browser reports state changes.
 type Event struct {
-	Kind      EventKind
-	Title     string
-	URL       string
-	Loading   LoadingState
-	LoadError LoadError
-	Cursor    CursorType
-	FatalCode int
-	FatalMsg  string
-	CrashErr  error
+	Kind        EventKind
+	Title       string
+	URL         string
+	Loading     LoadingState
+	LoadError   LoadError
+	Cursor      CursorType
+	ContentSize ContentMetrics
+	FatalCode   int
+	FatalMsg    string
+	CrashErr    error
 }
 
 // Option configures a Controller.
@@ -93,9 +96,12 @@ type controllerConfig struct {
 	cacheDir   string
 	scale      float32
 	transport  TransportMode
-	policy     Policy
-	resources  ResourceProvider
-	stderr     io.Writer
+	policy        Policy
+	resources     ResourceProvider
+	contentSizing bool
+	maxHeight     int
+	minHeight     int
+	stderr        io.Writer
 }
 
 // WithHelperPath sets an explicit path to the native gowaku-webview-helper binary.
@@ -134,6 +140,20 @@ func WithResources(p ResourceProvider) Option {
 	return func(c *controllerConfig) { c.resources = p }
 }
 
+// WithContentSizing enables intrinsic content-height measurement over the dedicated internal
+// sizing channel, capping the viewport height at maxHeight (0 = uncapped).
+func WithContentSizing(maxHeight int) Option {
+	return func(c *controllerConfig) {
+		c.contentSizing = true
+		c.maxHeight = maxHeight
+	}
+}
+
+// WithMinHeight sets the minimum logical height in pixels when content sizing is enabled.
+func WithMinHeight(minHeight int) Option {
+	return func(c *controllerConfig) { c.minHeight = minHeight }
+}
+
 // WithStderr redirects helper stderr diagnostics.
 func WithStderr(w io.Writer) Option {
 	return func(c *controllerConfig) { c.stderr = w }
@@ -159,11 +179,15 @@ type Controller struct {
 	title       string
 	url         string
 	cursor      CursorType
-	loading     LoadingState
-	frame       *image.RGBA
-	frameScale  float32
-	onFrame     func(*image.RGBA)
-	onEvent     func(Event)
+	loading        LoadingState
+	contentMetrics ContentMetrics
+	effectiveH     int
+	loopGuard      resizeLoopGuard
+	frame          *image.RGBA
+	frameScale     float32
+	onFrame        func(*image.RGBA)
+	onEvent        func(Event)
+	onContentSize  func(ContentMetrics, int)
 }
 
 // NewController creates a new independent WebView controller.
@@ -248,6 +272,7 @@ func (c *Controller) Start(ctx context.Context, width, height int, scale float32
 		AllowPopups:      c.cfg.policy.AllowPopups,
 		AllowDownloads:   c.cfg.policy.AllowDownloads,
 		AllowedOrigins:   strings.Join(c.cfg.policy.AllowedOrigins, "\n"),
+		ContentSizing:    c.cfg.contentSizing,
 		Stderr:           c.cfg.stderr,
 		OnFrame:          c.handleFrame,
 		OnEvent:          c.handleEvent,
@@ -387,6 +412,53 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 	case msg.Cursor != nil:
 		c.cursor = msg.Cursor.Cursor
 		ev = Event{Kind: EventCursor, Cursor: msg.Cursor.Cursor}
+	case msg.ContentSize != nil:
+		m := ContentMetrics{
+			ContentHeight: int(msg.ContentSize.ContentHeight),
+			ScrollHeight:  int(msg.ContentSize.ScrollHeight),
+			ClientHeight:  int(msg.ContentSize.ClientHeight),
+			ScrollTop:     int(msg.ContentSize.ScrollTop),
+			Width:         int(msg.ContentSize.Width),
+		}
+		c.contentMetrics = m
+		ev = Event{Kind: EventContentSize, ContentSize: m}
+		if c.cfg.contentSizing {
+			targetH := ClampContentHeight(m.ContentHeight, c.cfg.minHeight, c.cfg.maxHeight)
+			effChanged := targetH != c.effectiveH
+			if effChanged && c.loopGuard.Allow(int(c.width), targetH, time.Now()) {
+				c.effectiveH = targetH
+				w := int(c.width)
+				sc := c.scale
+				sess := c.session
+				onCS := c.onContentSize
+				fn := c.onEvent
+				c.mu.Unlock()
+				if sess != nil && w > 0 && targetH > 0 {
+					c.mu.Lock()
+					c.height = uint32(targetH)
+					c.mu.Unlock()
+					_ = sess.Resize(uint32(w), uint32(targetH), sc)
+				}
+				if onCS != nil {
+					onCS(m, targetH)
+				}
+				if fn != nil {
+					fn(ev)
+				}
+				return
+			}
+			onCS := c.onContentSize
+			effH := c.effectiveH
+			fn := c.onEvent
+			c.mu.Unlock()
+			if onCS != nil {
+				onCS(m, effH)
+			}
+			if fn != nil {
+				fn(ev)
+			}
+			return
+		}
 	}
 	fn := c.onEvent
 	c.mu.Unlock()
@@ -668,6 +740,48 @@ func (c *Controller) Crashed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.crashed
+}
+
+// ContentSizing reports whether intrinsic content-height measurement is enabled.
+func (c *Controller) ContentSizing() bool {
+	return c.cfg.contentSizing
+}
+
+// ContentMetrics returns the latest measured document height and scroll state.
+func (c *Controller) ContentMetrics() ContentMetrics {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.contentMetrics
+}
+
+// EffectiveHeight returns the current clamped logical height for ContentHeight mode,
+// or the viewport height if no measurement has arrived yet.
+func (c *Controller) EffectiveHeight() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.effectiveH > 0 {
+		return c.effectiveH
+	}
+	return int(c.height)
+}
+
+// CanConsumeScroll reports whether a capped ContentHeight view should consume a
+// vertical wheel delta instead of passing it to the outer native scroll container.
+func (c *Controller) CanConsumeScroll(deltaY float32) bool {
+	c.mu.Lock()
+	m := c.contentMetrics
+	cs := c.cfg.contentSizing
+	c.mu.Unlock()
+	if !cs {
+		return true
+	}
+	return CanConsumeVerticalScroll(m, deltaY)
+}
+
+func (c *Controller) setOnContentSize(fn func(ContentMetrics, int)) {
+	c.mu.Lock()
+	c.onContentSize = fn
+	c.mu.Unlock()
 }
 
 func (c *Controller) Size() (int, int) {

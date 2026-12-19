@@ -27,9 +27,14 @@ type WebView struct {
 	BaseURL    string
 	Label      string
 	Scale      float32
+	Sizing     SizingMode
+	MaxHeight  int
+	MinHeight  int
+	Offscreen  bool
 
-	OnError func(error)
-	OnEvent func(Event)
+	OnError         func(error)
+	OnEvent         func(Event)
+	OnContentHeight func(height int)
 }
 
 func (w WebView) CreateState() core.State {
@@ -47,8 +52,10 @@ type webViewState struct {
 	started    bool
 	width      int
 	height     int
-	held       bool
-	scale      float32
+	held          bool
+	scale         float32
+	offscreen     bool
+	contentHeight int
 }
 
 func (s *webViewState) InitState() {
@@ -56,7 +63,14 @@ func (s *webViewState) InitState() {
 	if w.Controller != nil {
 		s.ctrl = w.Controller
 	} else {
-		s.ctrl = NewController()
+		var opts []Option
+		if w.Sizing == ContentHeight {
+			opts = append(opts, WithContentSizing(w.MaxHeight))
+			if w.MinHeight > 0 {
+				opts = append(opts, WithMinHeight(w.MinHeight))
+			}
+		}
+		s.ctrl = NewController(opts...)
 		s.owned = true
 	}
 	s.scale = w.Scale
@@ -103,11 +117,31 @@ func (s *webViewState) InitState() {
 			})
 		})
 	}
+	s.ctrl.setOnContentSize(func(_ ContentMetrics, effH int) {
+		if effH <= 0 {
+			return
+		}
+		onCH := s.Widget().(WebView).OnContentHeight
+		gowaku.Post(func() {
+			if !s.Mounted() {
+				return
+			}
+			if s.contentHeight != effH {
+				s.SetState(func() {
+					s.contentHeight = effH
+				})
+				if onCH != nil {
+					onCH(effH)
+				}
+			}
+		})
+	})
 }
 
 func (s *webViewState) Dispose() {
 	if s.ctrl != nil {
 		s.ctrl.OnFrame(nil)
+		s.ctrl.setOnContentSize(nil)
 		if s.owned {
 			_ = s.ctrl.Close()
 		}
@@ -163,17 +197,36 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 	if scale <= 0 {
 		scale = 1.0
 	}
+	if wv.Offscreen != s.offscreen {
+		s.offscreen = wv.Offscreen
+		_ = s.ctrl.SetHidden(wv.Offscreen)
+	}
 
 	return basic.LayoutBuilder{
 		Content: func(_ core.BuildContext, c layout.Constraints) core.Widget {
 			w := int(math.Round(float64(c.MaxW)))
-			h := int(math.Round(float64(c.MaxH)))
-			if !math.IsInf(float64(c.MaxW), 0) && !math.IsInf(float64(c.MaxH), 0) && w > 0 && h > 0 {
+			if w <= 0 || math.IsInf(float64(c.MaxW), 0) {
+				w = 640
+			}
+			var h int
+			if wv.Sizing == ContentHeight || s.ctrl.ContentSizing() {
+				h = s.contentHeight
+				if h <= 0 {
+					h = s.ctrl.EffectiveHeight()
+				}
+				if h <= 0 {
+					if wv.MinHeight > 0 {
+						h = wv.MinHeight
+					} else {
+						h = 120
+					}
+				}
+				if wv.MaxHeight > 0 && h > wv.MaxHeight {
+					h = wv.MaxHeight
+				}
 				s.ensureSize(w, h, scale)
 			} else {
-				if w <= 0 || math.IsInf(float64(c.MaxW), 0) {
-					w = 640
-				}
+				h = int(math.Round(float64(c.MaxH)))
 				if h <= 0 || math.IsInf(float64(c.MaxH), 0) {
 					h = 480
 				}
@@ -227,8 +280,15 @@ func (s *webViewState) Build(ctx core.BuildContext) core.Widget {
 						}
 					case core.PointerScroll:
 						if e.Scroll.X != 0 || e.Scroll.Y != 0 {
-							e.Handled = true
-							_ = s.ctrl.SendWheel(x, y, int(e.Scroll.X*48), int(e.Scroll.Y*48), 0)
+							if wv.Sizing == ContentHeight || s.ctrl.ContentSizing() {
+								if e.Scroll.X != 0 || s.ctrl.CanConsumeScroll(e.Scroll.Y) {
+									e.Handled = true
+									_ = s.ctrl.SendWheel(x, y, int(e.Scroll.X*48), int(e.Scroll.Y*48), 0)
+								}
+							} else {
+								e.Handled = true
+								_ = s.ctrl.SendWheel(x, y, int(e.Scroll.X*48), int(e.Scroll.Y*48), 0)
+							}
 						}
 					}
 				},

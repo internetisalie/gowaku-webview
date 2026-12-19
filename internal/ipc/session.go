@@ -53,6 +53,7 @@ type Config struct {
 	AllowPopups      bool
 	AllowDownloads   bool
 	AllowedOrigins   string
+	ContentSizing    bool
 	Stderr           io.Writer
 	OnFrame          func(img *image.RGBA, width, height int, scale float32)
 	OnEvent          func(msg proto.HelperMessage)
@@ -366,6 +367,7 @@ func (s *Session) handshake(
 			AllowPopups:      cfg.AllowPopups,
 			AllowDownloads:   cfg.AllowDownloads,
 			AllowedOrigins:   cfg.AllowedOrigins,
+			ContentSizing:    cfg.ContentSizing,
 		},
 	}
 	if err := s.send(&initMsg); err != nil {

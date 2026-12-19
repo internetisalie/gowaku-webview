@@ -76,6 +76,7 @@ message Init {
   bool allow_popups = 14;
   bool allow_downloads = 15;
   string allowed_origins = 16;
+  bool content_sizing = 17;
 }
 
 message LoadURL {
@@ -223,6 +224,14 @@ message ResourceCancel {
   uint64 request_id = 1;
 }
 
+message ContentSizeEvent {
+  uint32 content_height = 1;
+  uint32 scroll_height = 2;
+  uint32 client_height = 3;
+  uint32 scroll_top = 4;
+  uint32 width = 5;
+}
+
 message HelperMessage {
   oneof payload {
     Hello hello = 1;
@@ -236,5 +245,6 @@ message HelperMessage {
     CursorEvent cursor = 9;
     ResourceRequest resource_request = 10;
     ResourceCancel resource_cancel = 11;
+    ContentSizeEvent content_size = 12;
   }
 }
