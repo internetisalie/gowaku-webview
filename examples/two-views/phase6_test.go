@@ -141,6 +141,44 @@ body { margin: 0; min-height: calc(100vh + 40px); }
 	t.Logf("resize loop guard stabilized viewport-relative CSS at height=%d", hLater)
 }
 
+// TestPhase6CollapsedMarginsFitTheView sizes a page whose first and last children's margins are wider
+// than the body's and collapse through it: the uncapped view is the page's whole height, and the
+// page cannot scroll inside it.
+func TestPhase6CollapsedMarginsFitTheView(t *testing.T) {
+	helperPath := os.Getenv("GOWAKU_WEBVIEW_HELPER")
+	if helperPath == "" {
+		t.Skip("GOWAKU_WEBVIEW_HELPER not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	ctrl := webview.NewController(webview.WithHelperPath(helperPath), webview.WithContentSizing(0))
+	defer ctrl.Close()
+	ch := make(chan webview.ContentMetrics, 64)
+	ctrl.OnEvent(func(ev webview.Event) {
+		if ev.Kind == webview.EventContentSize {
+			select {
+			case ch <- ev.ContentSize:
+			default:
+			}
+		}
+	})
+	if err := ctrl.Start(ctx, 400, 100, 1.0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	page := `<!doctype html><html><body style="margin:8px"><p style="margin:40px 0">First</p>` +
+		`<div style="height:300px;background:#2a9d8f"></div><p style="margin:40px 0">Last</p></body></html>`
+	if err := ctrl.LoadHTML(page, ""); err != nil {
+		t.Fatalf("LoadHTML: %v", err)
+	}
+	m := waitContentMetrics(t, ch, "the page at its whole height", func(m webview.ContentMetrics) bool {
+		return m.ContentHeight > 300 && m.ClientHeight == m.ContentHeight
+	})
+	if m.ScrollHeight > m.ClientHeight || ctrl.CanConsumeScroll(-1) || ctrl.CanConsumeScroll(1) {
+		t.Fatalf("the page scrolls inside its view: %+v", m)
+	}
+	t.Logf("collapsed margins: %+v", m)
+}
+
 // TestPhase6CappedScrollCoordinationAndOffscreen verifies:
 //   - Uncapped widget never traps outer scrolling.
 //   - Capped widget scrolls internally and hands off to outer scrolling at top & bottom boundaries.

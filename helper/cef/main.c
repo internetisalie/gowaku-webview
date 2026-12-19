@@ -1094,6 +1094,11 @@ static void inject_sizing_observer(session_t *s, cef_frame_t *frame) {
         "try{const r=document.createRange();r.selectNodeContents(b);"
         "const rr=r.getBoundingClientRect();"
         "if(rr.height>0){const rh=Math.ceil(rr.height+mt+mb);if(rh>ch)ch=rh;}}catch(e){}"
+        /* The root holds the body's margins as they collapse with its children's: a first
+         * paragraph's top margin wider than the body's lies outside the body's box. */
+        "const ds=getComputedStyle(d);"
+        "const dh=Math.ceil(d.getBoundingClientRect().height+(parseFloat(ds.marginTop)||0)+(parseFloat(ds.marginBottom)||0));"
+        "if(dh>ch)ch=dh;"
         "if(ch<1)ch=1;"
         "const sh=Math.ceil(Math.max(d.scrollHeight,b.scrollHeight,ch));"
         "const clh=Math.ceil(d.clientHeight||window.innerHeight||0);"
@@ -1114,7 +1119,7 @@ static void inject_sizing_observer(session_t *s, cef_frame_t *frame) {
         "if(document.fonts.addEventListener)document.fonts.addEventListener('loadingdone',sched);}"
         "measure();"
         "})();";
-    char js[2048];
+    char js[4096];
     int n = snprintf(js, sizeof(js), tmpl, s->sizing_prefix);
     if (n <= 0 || (size_t)n >= sizeof(js)) return;
     cef_string_t code = {0}, script_url = {0};
