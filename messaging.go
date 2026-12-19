@@ -23,7 +23,8 @@ var (
 
 // MessagingConfig configures opt-in, structured, asynchronous JS <-> Go messaging.
 type MessagingConfig struct {
-	// MaxBytes bounds both incoming and outgoing JSON payloads (defaults to 64 KiB).
+	// MaxBytes bounds both incoming and outgoing JSON payloads in UTF-8 bytes (defaults to 64 KiB).
+	// A payload over it is refused with an error on the side that posts it, never truncated.
 	MaxBytes int
 	// Origin restricts messaging to an exact origin (scheme://host[:port]).
 	// If empty, the controller's ephemeral ResourceProvider origin is used.

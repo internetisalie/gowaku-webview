@@ -1051,7 +1051,8 @@ static void inject_messaging_bridge(session_t *s, cef_frame_t *frame) {
         "postMessage:function(channel,data){"
         "if(typeof channel!=='string'||!channel||channel.indexOf(':')>=0){throw new Error('invalid channel');}"
         "const json=JSON.stringify(data===undefined?null:data);"
-        "if(json.length>maxBytes){throw new Error('message exceeds max size');}"
+        /* The helper counts the payload in UTF-8 bytes, so the page counts it the same way. */
+        "if(new TextEncoder().encode(json).length>maxBytes){throw new Error('message exceeds max size');}"
         "emit(pfx+channel+':'+json);"
         "},"
         "onMessage:function(channel,fn){"

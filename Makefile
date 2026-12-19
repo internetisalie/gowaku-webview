@@ -83,7 +83,7 @@ helper: cef generate
 	cp packaging/macos/helper-Info.plist "$(HELPER_APP)/Contents/Info.plist"
 	rm -rf "$(HELPER_APP)/Contents/Frameworks/Chromium Embedded Framework.framework"
 	cp -R "$(CEF_DIR)/Release/Chromium Embedded Framework.framework" "$(HELPER_APP)/Contents/Frameworks/"
-	clang -O2 -Wall -Wextra -DPB_ENABLE_MALLOC \
+	clang -O2 -Wall -Wextra -DPB_ENABLE_MALLOC -DPB_FIELD_32BIT \
 	  -I"$(CEF_DIR)" -I"$(NANOPB_DIR)" -I"$(GEN_DIR)" -Ihelper/cef \
 	  helper/cef/main.c helper/cef/mac_init.m "$(GEN_DIR)/webview.pb.c" \
 	  "$(NANOPB_DIR)/pb_common.c" "$(NANOPB_DIR)/pb_encode.c" "$(NANOPB_DIR)/pb_decode.c" \
@@ -113,7 +113,7 @@ helper: cef generate
 	  base="$${f##*/}"; \
 	  [ -e "$(OUT_DIR)/$$base" ] || ln -s "$$f" "$(OUT_DIR)/$$base"; \
 	done
-	$(CC) -O2 -Wall -Wextra -pthread -D_GNU_SOURCE -DPB_ENABLE_MALLOC \
+	$(CC) -O2 -Wall -Wextra -pthread -D_GNU_SOURCE -DPB_ENABLE_MALLOC -DPB_FIELD_32BIT \
 	  -I"$(CEF_DIR)" -I"$(NANOPB_DIR)" -I"$(GEN_DIR)" \
 	  helper/cef/main.c "$(GEN_DIR)/webview.pb.c" \
 	  "$(NANOPB_DIR)/pb_common.c" "$(NANOPB_DIR)/pb_encode.c" "$(NANOPB_DIR)/pb_decode.c" \

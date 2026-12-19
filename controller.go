@@ -203,6 +203,8 @@ type Controller struct {
 	msgNavCtx      context.Context
 	msgNavCancel   context.CancelFunc
 	msgHandlers    map[string]MessageHandler
+	msgQueue       []msgDelivery
+	msgDraining    bool
 	frame          *image.RGBA
 	frameScale     float32
 	onFrame        func(*image.RGBA)
@@ -519,16 +521,19 @@ func (c *Controller) handleEvent(msg proto.HelperMessage) {
 			len(am.Payload) <= c.msgMaxBytes {
 			handler := c.msgHandlers[am.Channel]
 			navCtx := c.msgNavCtx
-			c.mu.Unlock()
 			if handler != nil && navCtx != nil {
-				m := Message{
-					Channel: am.Channel,
-					Origin:  am.Origin,
-					DocGen:  am.NavGen,
-					Payload: append(json.RawMessage(nil), am.Payload...),
-				}
-				go handler(navCtx, m)
+				c.enqueueMessage(msgDelivery{
+					ctx:     navCtx,
+					handler: handler,
+					msg: Message{
+						Channel: am.Channel,
+						Origin:  am.Origin,
+						DocGen:  am.NavGen,
+						Payload: append(json.RawMessage(nil), am.Payload...),
+					},
+				})
 			}
+			c.mu.Unlock()
 			return
 		}
 		c.mu.Unlock()
@@ -907,8 +912,45 @@ func (c *Controller) setOnContentSize(fn func(ContentMetrics, int)) {
 	c.mu.Unlock()
 }
 
+// msgDelivery is one incoming message waiting for its handler.
+type msgDelivery struct {
+	ctx     context.Context
+	handler MessageHandler
+	msg     Message
+}
+
+// enqueueMessage queues d for delivery and starts the drain goroutine when none is running.
+// The caller holds c.mu. The queue is unbounded, so the control reader never waits on a handler.
+func (c *Controller) enqueueMessage(d msgDelivery) {
+	c.msgQueue = append(c.msgQueue, d)
+	if !c.msgDraining {
+		c.msgDraining = true
+		go c.drainMessages()
+	}
+}
+
+// drainMessages calls handlers one at a time in arrival order, and exits when the queue is empty.
+func (c *Controller) drainMessages() {
+	for {
+		c.mu.Lock()
+		if len(c.msgQueue) == 0 {
+			c.msgQueue = nil
+			c.msgDraining = false
+			c.mu.Unlock()
+			return
+		}
+		d := c.msgQueue[0]
+		c.msgQueue[0] = msgDelivery{}
+		c.msgQueue = c.msgQueue[1:]
+		c.mu.Unlock()
+		d.handler(d.ctx, d.msg)
+	}
+}
+
 // HandleMessage registers an explicit asynchronous handler for incoming messages on channel.
-// Passing nil removes the handler.
+// Messages reach their handlers in the order the page posted them, one handler call at a time,
+// on a goroutine other than the caller's. A handler that blocks holds back the messages after it
+// until it returns or its context is canceled. Passing nil removes the handler.
 func (c *Controller) HandleMessage(channel string, fn MessageHandler) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
