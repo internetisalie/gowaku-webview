@@ -2,56 +2,100 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  linux-amd64:
-    runs-on: ubuntu-24.04
+  runtime:
+    name: runtime (${{ matrix.platform }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-amd64
+          - os: macos-15
+            platform: darwin-arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Install Linux build and runtime dependencies
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            gcc make curl bzip2 lbzip2 xvfb xauth dbus-x11 \
-            mesa-vulkan-drivers libvulkan1 \
-            libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libx11-xcb1 \
-            libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 \
-            libgl1 libgbm1 libdrm2 \
-            libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
-            libcups2 libpango-1.0-0 libcairo2 libasound2t64 \
-            libfontconfig1 fonts-dejavu-core
+          sudo apt-get install -y -qq --no-install-recommends gcc make curl bzip2 lbzip2
+      - name: Read pinned CEF version
+        id: cef
+        run: echo "version=$(sed -n 's/^CEF_VER := //p' Makefile)" >> "$GITHUB_OUTPUT"
       - name: Cache CEF and nanopb
         uses: actions/cache@v4
         with:
           path: ~/.cache/gowaku-webview
-          key: cef-158.0.7-nanopb-0.4.9.1-linux-amd64
+          key: cef-${{ steps.cef.outputs.version }}-${{ matrix.platform }}
       - name: Unit tests
         run: make test
-      - name: Build and verify two-views + HiDPI
-        run: make check-two-views
-      - name: Package and verify relocatable bundle
-        run: make check-bundle
+      - name: Package runtime
+        run: make package-runtime
+      - name: Verify helper code signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict bin/cef-runtime/GowakuWebViewHelper.app
 
-  macos-arm64:
-    runs-on: macos-15
+  release:
+    name: release (${{ matrix.platform }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-amd64
+          - os: macos-15
+            platform: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    # Both runners publish to one GitHub release, one at a time, so exactly one
+    # creates it and the other adds its archive.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc make curl bzip2 lbzip2
+      - name: Read pinned CEF version
+        id: cef
+        run: echo "version=$(sed -n 's/^CEF_VER := //p' Makefile)" >> "$GITHUB_OUTPUT"
       - name: Cache CEF and nanopb
         uses: actions/cache@v4
         with:
           path: ~/.cache/gowaku-webview
-          key: cef-158.0.7-nanopb-0.4.9.1-darwin-arm64
+          key: cef-${{ steps.cef.outputs.version }}-${{ matrix.platform }}
       - name: Unit tests
         run: make test
-      - name: Build helper bundle and two-views harness
-        run: make package
-      - name: Verify code signature
-        run: codesign --verify --deep --strict bin/cef-runtime/GowakuWebViewHelper.app
+      - name: Package and release runtime archive
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

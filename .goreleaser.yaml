@@ -1,0 +1,24 @@
+version: 2
+project_name: gowaku-webview
+
+# GoReleaser's own output stays apart from the Makefile's DIST_DIR.
+dist: dist/goreleaser
+
+before:
+  hooks:
+    - make package-runtime
+
+builds:
+  - skip: true
+
+checksum:
+  name_template: "checksums-{{ .Env.PLATFORM }}.txt"
+  algorithm: sha256
+  extra_files:
+    - glob: "dist/gowaku-webview-runtime-{{ .Env.PLATFORM }}.tar.gz"
+
+release:
+  # Each platform runner publishes its own archive to the same release.
+  mode: keep-existing
+  extra_files:
+    - glob: "dist/gowaku-webview-runtime-{{ .Env.PLATFORM }}.tar.gz"

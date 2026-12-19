@@ -16,3 +16,18 @@ make test            # Go unit tests (codec, protocol version rejection, stale-f
 make build           # Downloads pinned CEF + nanopb, builds C helper + two-views harness
 make check-two-views # Runs Milestone 1 Xvfb Go integration test
 ```
+
+## Runtime releases
+
+Each `v*` tag publishes a GitHub release carrying the prebuilt CEF runtime (the helper plus the
+pinned CEF binaries, `LICENSE.txt` and `CREDITS.html`) for each supported platform. Each
+platform's runner builds its archive natively with `make package-runtime` and publishes it with
+GoReleaser (`.goreleaser.yaml`):
+
+| platform | archive | checksums |
+|---|---|---|
+| Linux amd64 | `gowaku-webview-runtime-linux-amd64.tar.gz` | `checksums-linux-amd64.txt` |
+| macOS arm64 | `gowaku-webview-runtime-darwin-arm64.tar.gz` | `checksums-darwin-arm64.txt` |
+
+Each checksums file holds the SHA-256 of its platform's archive, in `sha256sum -c` format.
+Archives are unsigned and carry no manifest.

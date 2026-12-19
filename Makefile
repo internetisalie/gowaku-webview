@@ -10,7 +10,7 @@ ifeq ($(UNAME_S),Darwin)
   TARGET_OS := darwin
   TARGET_ARCH := arm64
   CEF_NAME := cef_binary_$(CEF_VER)_macosarm64_minimal
-  CEF_SHA256 ?=
+  CEF_SHA256 := 45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647
   NANOPB_NAME := nanopb-$(NANOPB_VER)-macosx-x86
   SHA256_CMD := shasum -a 256 -c -
 else
