@@ -130,6 +130,11 @@ build: helper harness
 run: build
 	./bin/two-views
 
+# Strips the staged copies of the CEF shared libraries and the helper; the minimal CEF
+# distribution's libcef.so carries debug info. The CEF download cache is never touched.
+STRIP ?= strip
+strip_staged = find $(1) -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' -o -name gowaku-webview-helper \) -exec $(STRIP) --strip-unneeded {} +
+
 package: build
 	@mkdir -p "$(DIST_DIR)"
 	@stage="$(DIST_DIR)/gowaku-webview-$(PLATFORM)"; \
@@ -141,6 +146,7 @@ package: build
 	  cp -R "$(HELPER_APP)" "$$stage/cef-runtime/"; \
 	else \
 	  cp -rL "$(OUT_DIR)"/* "$$stage/cef-runtime/"; \
+	  $(call strip_staged,"$$stage/cef-runtime"); \
 	fi; \
 	tar -C "$(DIST_DIR)" -czf "$(DIST_DIR)/gowaku-webview-$(PLATFORM).tar.gz" "gowaku-webview-$(PLATFORM)"; \
 	rm -rf "$$stage"; \
@@ -156,6 +162,7 @@ package-runtime: helper
 	  cp -R "$(HELPER_APP)" "$$stage/"; \
 	else \
 	  cp -rL "$(OUT_DIR)"/* "$$stage/"; \
+	  $(call strip_staged,"$$stage"); \
 	fi; \
 	tar -C "$$stage" -czf "$(DIST_DIR)/gowaku-webview-runtime-$(PLATFORM).tar.gz" .; \
 	rm -rf "$$stage"; \

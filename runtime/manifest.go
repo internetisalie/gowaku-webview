@@ -171,7 +171,7 @@ func validateRelease(r *Release) error {
 // DefaultHelperRelPath returns the conventional helper path inside a runtime bundle.
 func DefaultHelperRelPath(platform string) string {
 	if platform == "darwin" {
-		return "gowaku-webview-helper.app/Contents/MacOS/gowaku-webview-helper"
+		return "GowakuWebViewHelper.app/Contents/MacOS/GowakuWebViewHelper"
 	}
 	return "gowaku-webview-helper"
 }

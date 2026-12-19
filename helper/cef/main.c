@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -48,6 +49,15 @@
 #define TRANSPORT_PIPE_FULL 0u
 #define TRANSPORT_PIPE_DIRTY 1u
 #define TRANSPORT_SHM_DIRTY 2u
+
+/* Longest a pointer event waits for the first paint at a new view size. */
+#define POINTER_HOLD_MAX_MS 250u
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 typedef struct session_s session_t;
 
@@ -147,6 +157,12 @@ struct session_s {
     size_t shm_slot_size;
     uint32_t shm_slot_idx;
     uint32_t last_painted_size_gen;
+    int hidden;
+    /* Set by a resize, cleared by the first paint at the new size. Chromium drops
+     * pointer events that arrive between a resize and that paint, so mouse and wheel
+     * messages, and every message after them to keep order, wait for it. */
+    int pointer_hold;
+    uint64_t pointer_hold_until_ms;
 
     cef_app_t app;
     client_wrap_t client;
@@ -773,6 +789,13 @@ static void CEF_CALLBACK render_on_paint(
     const cef_rect_t *rects = need_full ? &full_rect : dirty_rects;
     size_t rcount = need_full ? 1 : dirty_count;
     s->last_painted_size_gen = s->size_gen;
+    if (s->pointer_hold) {
+        float ew = (float)s->width * sc, eh = (float)s->height * sc;
+        if ((float)width > ew - 1.0f && (float)width < ew + 1.0f &&
+            (float)height > eh - 1.0f && (float)height < eh + 1.0f) {
+            s->pointer_hold = 0;
+        }
+    }
 
     /* Mode 2: POSIX Shared Memory + dirty rects (zero pixel bytes over pipe). */
     if (s->transport_mode == TRANSPORT_SHM_DIRTY && s->shm_ptr != NULL && frame_bytes <= s->shm_slot_size) {
@@ -1290,12 +1313,19 @@ static void handle_host_message(session_t *s, const gowaku_webview_v1_HostMessag
         break;
     case gowaku_webview_v1_HostMessage_resize_tag:
         if (msg->payload.resize.width > 0 && msg->payload.resize.height > 0) {
+            float sc = msg->payload.resize.scale > 0.0f ? msg->payload.resize.scale : 1.0f;
+            int changed = s->width != msg->payload.resize.width ||
+                          s->height != msg->payload.resize.height || s->scale != sc;
             s->size_gen = msg->payload.resize.size_gen;
             s->width = msg->payload.resize.width;
             s->height = msg->payload.resize.height;
-            s->scale = msg->payload.resize.scale > 0.0f ? msg->payload.resize.scale : 1.0f;
+            s->scale = sc;
             h->notify_screen_info_changed(h);
             h->was_resized(h);
+            if (changed && !s->hidden) {
+                s->pointer_hold = 1;
+                s->pointer_hold_until_ms = mono_ms() + POINTER_HOLD_MAX_MS;
+            }
         }
         break;
     case gowaku_webview_v1_HostMessage_mouse_tag: {
@@ -1357,7 +1387,9 @@ static void handle_host_message(session_t *s, const gowaku_webview_v1_HostMessag
         }
         break;
     case gowaku_webview_v1_HostMessage_set_hidden_tag:
-        h->was_hidden(h, msg->payload.set_hidden.hidden ? 1 : 0);
+        s->hidden = msg->payload.set_hidden.hidden ? 1 : 0;
+        if (s->hidden) s->pointer_hold = 0; /* a hidden view paints nothing */
+        h->was_hidden(h, s->hidden);
         break;
     case gowaku_webview_v1_HostMessage_clipboard_tag: {
         cef_frame_t *f = b->get_focused_frame(b);
@@ -1776,6 +1808,12 @@ int main(int argc, char **argv) {
                 ssize_t n = read(s->ctrl_in_fd, rb.buf + rb.len, rb.cap - rb.len);
                 if (n > 0) {
                     rb.len += (size_t)n;
+                } else if (n == 0) {
+                    s->closing = 1;
+                    s->host->close_browser(s->host, 1);
+                }
+                /* Decode on every pass: held messages stay buffered with no new read. */
+                if (n != 0) {
                     while (rb.len >= 4) {
                         uint32_t mlen = (uint32_t)rb.buf[0] | ((uint32_t)rb.buf[1] << 8) | ((uint32_t)rb.buf[2] << 16) | ((uint32_t)rb.buf[3] << 24);
                         if (mlen > MAX_CONTROL_BYTES) {
@@ -1787,6 +1825,16 @@ int main(int argc, char **argv) {
                         gowaku_webview_v1_HostMessage hm = gowaku_webview_v1_HostMessage_init_zero;
                         pb_istream_t ms = pb_istream_from_buffer(rb.buf + 4, mlen);
                         if (pb_decode(&ms, gowaku_webview_v1_HostMessage_fields, &hm)) {
+                            if (s->pointer_hold &&
+                                (hm.which_payload == gowaku_webview_v1_HostMessage_mouse_tag ||
+                                 hm.which_payload == gowaku_webview_v1_HostMessage_wheel_tag)) {
+                                if (mono_ms() < s->pointer_hold_until_ms) {
+                                    /* Leave it and everything after it buffered until the paint. */
+                                    pb_release(gowaku_webview_v1_HostMessage_fields, &hm);
+                                    break;
+                                }
+                                s->pointer_hold = 0;
+                            }
                             handle_host_message(s, &hm);
                             pb_release(gowaku_webview_v1_HostMessage_fields, &hm);
                         }
@@ -1794,9 +1842,6 @@ int main(int argc, char **argv) {
                         memmove(rb.buf, rb.buf + consumed, rb.len - consumed);
                         rb.len -= consumed;
                     }
-                } else if (n == 0) {
-                    s->closing = 1;
-                    s->host->close_browser(s->host, 1);
                 }
             }
         }
